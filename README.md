@@ -10,6 +10,11 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x86__64-0078D6?style=flat-square&logo=windows)](https://github.com/japansensei/rct-rust/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](LICENSE)
 
+<br />
+<br />
+
+<img src="assets/poster.jpg" alt="RCT — Консоль и файлы в одном окне" width="100%" />
+
 </div>
 
 ---
@@ -62,25 +67,6 @@ cargo build --release --locked
 ```
 
 > В проекте используется криптографический бэкенд `ring` (через `russh`), поэтому NASM не требуется.
-
-## Структура проекта
-
-```text
-src/
-├── main.rs         # Точка входа eframe, параметры безрамочного окна
-├── app.rs          # Оболочка приложения, вкладки сессий, модальные окна, статус-бар
-├── theme.rs        # Тёмная палитра и стили элементов управления
-├── settings.rs     # Загрузка/сохранение настроек (settings.json)
-├── loader_ui.rs    # Анимации загрузки (Круг / Полоска), блюр и векторные иконки
-├── crypto.rs       # AES-256-GCM шифрование и интеграция с Windows DPAPI
-├── profiles.rs     # Зашифрованное хранилище профилей серверов
-├── ssh.rs          # Асинхронный backend russh + russh-sftp, RTT ping, df, стриминг
-├── terminal_ui.rs  # VT100-рендерер, управление фокусом и вводом
-├── sftp_ui.rs      # Файловый менеджер, мультивыбор, контекстные меню, модалки
-├── editor_ui.rs    # Вкладки редактора кода, подсветка синтаксиса, поиск/замена
-├── archive.rs      # Pure-Rust генераторы .zip и .tar.gz
-└── win_drag.rs     # Нативный Win32 OLE outbound drag-and-drop
-```
 
 ## Лицензия
 
