@@ -1,0 +1,61 @@
+[package]
+name = "rct_rust"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = [
+    "glow",
+    "clipboard",
+    "default_fonts",
+    "system_fonts",
+    "links",
+    "accesskit",
+] }
+russh = { version = "0.67.1", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
+russh-sftp = "4.0.0"
+vt100 = "0.18.1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "fs", "macros"] }
+aes-gcm = "0.11.1"
+base64 = "0.22.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1", features = ["v4", "serde"] }
+rfd = "0.18.0"
+chrono = "0.4"
+anyhow = "1.0"
+flate2 = "1.1.11"
+crc32fast = "1.5.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+] }
+windows-core = "0.62.2"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }

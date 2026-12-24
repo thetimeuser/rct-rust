@@ -1,0 +1,2211 @@
+use crate::archive::ArchiveFormat;
+use crate::editor_ui;
+use crate::loader_ui::{self, BtnStyle, IconKind};
+use crate::settings::AppSettings;
+use crate::ssh::{
+    join_remote_path, parent_remote_path, shell_quote_single, PtyCommand, RemoteEntry, SftpCommand,
+};
+use crate::theme;
+use crate::win_drag::{OutboundDragItem, OutboundDragRequest};
+use chrono::{DateTime, Local, Utc};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2,
+};
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Instant;
+use tokio::sync::mpsc::UnboundedSender;
+
+#[derive(Debug)]
+pub enum SftpUiAction {
+    OpenInEditor(Vec<String>),
+    StartOutboundDrag(OutboundDragRequest),
+}
+
+pub struct TransferStatus {
+    pub label: String,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortColumn {
+    Name,
+    Size,
+    Modified,
+}
+
+enum PickerResult {
+    UploadFiles(Vec<PathBuf>),
+    DownloadTarget {
+        remote_path: String,
+        local_path: PathBuf,
+    },
+    DownloadDirTarget {
+        remote_dir: String,
+        local_dir: PathBuf,
+    },
+    DownloadManyTarget {
+        items: Vec<(String, bool)>,
+        local_parent_dir: PathBuf,
+    },
+    DownloadArchiveTarget {
+        items: Vec<(String, bool)>,
+        local_archive_path: PathBuf,
+        format: ArchiveFormat,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Columns {
+    icon_x: f32,
+    icon_w: f32,
+    name_x: f32,
+    name_w: f32,
+    size_x: f32,
+    size_w: f32,
+    perms_x: f32,
+    perms_w: f32,
+    mtime_x: f32,
+    mtime_w: f32,
+}
+
+fn compute_columns(total_w: f32) -> Columns {
+    let icon_w = 28.0;
+    let size_w = 78.0;
+    let perms_w = if total_w >= 430.0 { 88.0 } else { 0.0 };
+    let mtime_w = if total_w >= 540.0 { 118.0 } else { 0.0 };
+    let name_w = (total_w - icon_w - size_w - perms_w - mtime_w).max(80.0);
+
+    let icon_x = 0.0;
+    let name_x = icon_x + icon_w;
+    let size_x = name_x + name_w;
+    let perms_x = size_x + size_w;
+    let mtime_x = perms_x + perms_w;
+
+    Columns {
+        icon_x,
+        icon_w,
+        name_x,
+        name_w,
+        size_x,
+        size_w,
+        perms_x,
+        perms_w,
+        mtime_x,
+        mtime_w,
+    }
+}
+
+pub struct SftpPaneState {
+    pub current_path: String,
+    pub path_input: String,
+    pub entries: Vec<RemoteEntry>,
+    pub selected_paths: BTreeSet<String>,
+    selection_anchor: Option<String>,
+    selection_cursor: Option<String>,
+    pub filter: String,
+    pub show_hidden: bool,
+    pub loading: bool,
+    pub loading_target: String,
+    loading_finished_at: Option<Instant>,
+    pub disk_free_bytes: Option<u64>,
+    pub last_error: Option<String>,
+    pub last_notice: Option<String>,
+    pub transfer: Option<TransferStatus>,
+
+    pub sort_col: SortColumn,
+    pub sort_asc: bool,
+
+    // Dialog states
+    pub show_mkdir_modal: bool,
+    pub mkdir_name: String,
+    pub show_mkfile_modal: bool,
+    pub mkfile_name: String,
+    pub rename_target: Option<(String, String)>,
+    pub delete_targets: Option<Vec<(String, String, bool)>>,
+    focus_modal_input: bool,
+    drag_origin: Option<(String, Pos2)>,
+
+    picker_rx: mpsc::Receiver<PickerResult>,
+    picker_tx: mpsc::Sender<PickerResult>,
+}
+
+impl Default for SftpPaneState {
+    fn default() -> Self {
+        let (picker_tx, picker_rx) = mpsc::channel();
+        Self {
+            current_path: "/".to_owned(),
+            path_input: "/".to_owned(),
+            entries: Vec::new(),
+            selected_paths: BTreeSet::new(),
+            selection_anchor: None,
+            selection_cursor: None,
+            filter: String::new(),
+            show_hidden: true,
+            loading: false,
+            loading_target: "/".to_owned(),
+            loading_finished_at: None,
+            disk_free_bytes: None,
+            last_error: None,
+            last_notice: None,
+            transfer: None,
+            sort_col: SortColumn::Name,
+            sort_asc: true,
+            show_mkdir_modal: false,
+            mkdir_name: String::new(),
+            show_mkfile_modal: false,
+            mkfile_name: String::new(),
+            rename_target: None,
+            delete_targets: None,
+            focus_modal_input: false,
+            drag_origin: None,
+            picker_rx,
+            picker_tx,
+        }
+    }
+}
+
+impl SftpPaneState {
+    pub fn has_open_modal(&self) -> bool {
+        self.show_mkdir_modal
+            || self.show_mkfile_modal
+            || self.rename_target.is_some()
+            || self.delete_targets.is_some()
+    }
+
+    pub fn begin_nav(&mut self, target_label: String) {
+        self.loading = true;
+        self.loading_target = target_label;
+        self.loading_finished_at = None;
+    }
+
+    pub fn on_dir_loaded(&mut self, path: String, entries: Vec<RemoteEntry>) {
+        let changed_dir = self.current_path != path;
+        self.current_path = path.clone();
+        self.path_input = path;
+        self.entries = entries;
+        self.loading = false;
+        self.loading_finished_at = Some(Instant::now());
+        self.last_error = None;
+        if changed_dir {
+            self.selected_paths.clear();
+            self.selection_anchor = None;
+            self.selection_cursor = None;
+        } else {
+            self.selected_paths
+                .retain(|p| self.entries.iter().any(|e| &e.full_path == p));
+        }
+    }
+
+    pub fn folder_loader_alpha(&self) -> f32 {
+        if self.loading {
+            1.0
+        } else if let Some(done_at) = self.loading_finished_at {
+            let elapsed = done_at.elapsed().as_secs_f32();
+            const FADE_SECS: f32 = 0.24;
+            (1.0 - elapsed / FADE_SECS).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn poll_pickers(&mut self, sftp_tx: &UnboundedSender<SftpCommand>) {
+        while let Ok(res) = self.picker_rx.try_recv() {
+            match res {
+                PickerResult::UploadFiles(files) => {
+                    for local_path in files {
+                        if let Some(name) =
+                            local_path.file_name().map(|n| n.to_string_lossy().into_owned())
+                        {
+                            let remote_path = join_remote_path(&self.current_path, &name);
+                            let _ = sftp_tx.send(SftpCommand::Upload {
+                                local_path,
+                                remote_path,
+                            });
+                        }
+                    }
+                }
+                PickerResult::DownloadTarget {
+                    remote_path,
+                    local_path,
+                } => {
+                    let _ = sftp_tx.send(SftpCommand::Download {
+                        remote_path,
+                        local_path,
+                    });
+                }
+                PickerResult::DownloadDirTarget {
+                    remote_dir,
+                    local_dir,
+                } => {
+                    let _ = sftp_tx.send(SftpCommand::DownloadDir {
+                        remote_dir,
+                        local_dir,
+                    });
+                }
+                PickerResult::DownloadManyTarget {
+                    items,
+                    local_parent_dir,
+                } => {
+                    let _ = sftp_tx.send(SftpCommand::DownloadManyToDir {
+                        items,
+                        local_parent_dir,
+                    });
+                }
+                PickerResult::DownloadArchiveTarget {
+                    items,
+                    local_archive_path,
+                    format,
+                } => {
+                    if items.len() == 1 {
+                        let (remote_path, is_dir) = items[0].clone();
+                        let _ = sftp_tx.send(SftpCommand::DownloadAsArchive {
+                            remote_path,
+                            is_dir,
+                            local_archive_path,
+                            format,
+                        });
+                    } else {
+                        let _ = sftp_tx.send(SftpCommand::DownloadManyAsArchive {
+                            items,
+                            local_archive_path,
+                            format,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn spawn_upload_picker(&self, ctx: egui::Context) {
+        let tx = self.picker_tx.clone();
+        std::thread::spawn(move || {
+            if let Some(files) = rfd::FileDialog::new()
+                .set_title("Выберите файлы для загрузки на сервер")
+                .pick_files()
+            {
+                let _ = tx.send(PickerResult::UploadFiles(files));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn spawn_download_picker(&self, remote_path: String, file_name: String, ctx: egui::Context) {
+        let tx = self.picker_tx.clone();
+        std::thread::spawn(move || {
+            if let Some(local_path) = rfd::FileDialog::new()
+                .set_title("Сохранить файл локально")
+                .set_file_name(&file_name)
+                .save_file()
+            {
+                let _ = tx.send(PickerResult::DownloadTarget {
+                    remote_path,
+                    local_path,
+                });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn spawn_download_dir_picker(
+        &self,
+        remote_dir: String,
+        folder_name: String,
+        ctx: egui::Context,
+    ) {
+        let tx = self.picker_tx.clone();
+        std::thread::spawn(move || {
+            if let Some(parent_dir) = rfd::FileDialog::new()
+                .set_title("Выберите папку на ПК для сохранения")
+                .pick_folder()
+            {
+                let local_dir = parent_dir.join(&folder_name);
+                let _ = tx.send(PickerResult::DownloadDirTarget {
+                    remote_dir,
+                    local_dir,
+                });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn spawn_download_many_picker(&self, items: Vec<(String, bool)>, ctx: egui::Context) {
+        let tx = self.picker_tx.clone();
+        std::thread::spawn(move || {
+            if let Some(local_parent_dir) = rfd::FileDialog::new()
+                .set_title("Выберите папку на ПК для скачивания выбранных файлов")
+                .pick_folder()
+            {
+                let _ = tx.send(PickerResult::DownloadManyTarget {
+                    items,
+                    local_parent_dir,
+                });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn spawn_download_archive_picker(
+        &self,
+        items: Vec<(String, bool)>,
+        suggested_base: String,
+        format: ArchiveFormat,
+        ctx: egui::Context,
+    ) {
+        let tx = self.picker_tx.clone();
+        let suggested = format!("{suggested_base}.{}", format.extension());
+        std::thread::spawn(move || {
+            if let Some(local_archive_path) = rfd::FileDialog::new()
+                .set_title("Сохранить архив на ПК")
+                .set_file_name(&suggested)
+                .save_file()
+            {
+                let _ = tx.send(PickerResult::DownloadArchiveTarget {
+                    items,
+                    local_archive_path,
+                    format,
+                });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn toggle_sort(&mut self, col: SortColumn) {
+        if self.sort_col == col {
+            self.sort_asc = !self.sort_asc;
+        } else {
+            self.sort_col = col;
+            self.sort_asc = matches!(col, SortColumn::Name);
+        }
+    }
+
+    pub fn apply_click_selection(
+        &mut self,
+        visible_paths: &[String],
+        clicked_idx: usize,
+        ctrl: bool,
+        shift: bool,
+    ) {
+        let Some(clicked_path) = visible_paths.get(clicked_idx).cloned() else {
+            return;
+        };
+
+        if shift {
+            let anchor_idx = self
+                .selection_anchor
+                .as_ref()
+                .and_then(|a| visible_paths.iter().position(|p| p == a))
+                .unwrap_or(clicked_idx);
+            let (lo, hi) = if anchor_idx <= clicked_idx {
+                (anchor_idx, clicked_idx)
+            } else {
+                (clicked_idx, anchor_idx)
+            };
+            if !ctrl {
+                self.selected_paths.clear();
+            }
+            for p in &visible_paths[lo..=hi] {
+                self.selected_paths.insert(p.clone());
+            }
+            self.selection_cursor = Some(clicked_path);
+        } else if ctrl {
+            if !self.selected_paths.remove(&clicked_path) {
+                self.selected_paths.insert(clicked_path.clone());
+            }
+            self.selection_anchor = Some(clicked_path.clone());
+            self.selection_cursor = Some(clicked_path);
+        } else {
+            self.selected_paths.clear();
+            self.selected_paths.insert(clicked_path.clone());
+            self.selection_anchor = Some(clicked_path.clone());
+            self.selection_cursor = Some(clicked_path);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_sftp_pane(
+    ui: &mut egui::Ui,
+    id_salt: egui::Id,
+    state: &mut SftpPaneState,
+    sftp_tx: &UnboundedSender<SftpCommand>,
+    pty_tx: &UnboundedSender<PtyCommand>,
+    connected: bool,
+    has_top_tabs: bool,
+    settings: &AppSettings,
+) -> Vec<SftpUiAction> {
+    let mut actions = Vec::new();
+    state.poll_pickers(sftp_tx);
+
+    let pane_rect = ui.max_rect();
+    let pane_w = pane_rect.width().max(240.0);
+    ui.set_max_width(pane_w);
+
+    let table_id = id_salt.with("sftp_table_focus");
+    let prev_spacing_y = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.0;
+
+    let top_corners = if has_top_tabs {
+        CornerRadius::ZERO
+    } else {
+        CornerRadius {
+            nw: 10,
+            ne: 10,
+            sw: 0,
+            se: 0,
+        }
+    };
+
+    // ─── Section 1: Header, Breadcrumbs & Path Bar ────────────────────────────
+    egui::Frame::new()
+        .fill(theme::BG_SURFACE)
+        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .corner_radius(top_corners)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            let inner_w = (pane_w - 26.0).max(180.0);
+            ui.set_width(inner_w);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+
+            // Row 1: Folder icon + "SFTP Файлы" + count pill | nav buttons
+            ui.horizontal(|ui| {
+                ui.set_min_height(26.0);
+                let (fi_rect, _) = ui.allocate_exact_size(Vec2::new(15.0, 15.0), Sense::hover());
+                paint_folder_icon(&ui.painter_at(fi_rect), fi_rect, theme::TEXT_MUTED);
+
+                ui.label(
+                    egui::RichText::new("SFTP Файлы")
+                        .strong()
+                        .size(13.5)
+                        .color(theme::TEXT_PRIMARY),
+                );
+                egui::Frame::new()
+                    .fill(theme::BG_SURFACE_ALT)
+                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{}", state.entries.len()))
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if loader_ui::icon_button(
+                        ui,
+                        IconKind::Terminal,
+                        "cd в консоли",
+                        26.0,
+                        connected,
+                        BtnStyle::Default,
+                    )
+                    .on_hover_text("Перейти в текущую папку в SSH-консоли слева")
+                    .clicked()
+                    {
+                        let cmd = format!("cd {}\r", shell_quote_single(&state.current_path));
+                        let _ = pty_tx.send(PtyCommand::Write(cmd.into_bytes()));
+                    }
+                    if loader_ui::icon_button(
+                        ui,
+                        IconKind::Refresh,
+                        "Обновить",
+                        26.0,
+                        connected,
+                        BtnStyle::Default,
+                    )
+                    .on_hover_text("Обновить список (F5)")
+                    .clicked()
+                    {
+                        let cur = state.current_path.clone();
+                        state.begin_nav(cur.clone());
+                        let _ = sftp_tx.send(SftpCommand::ListDir(cur));
+                    }
+                    if loader_ui::icon_button(
+                        ui,
+                        IconKind::Home,
+                        "Домой",
+                        26.0,
+                        connected,
+                        BtnStyle::Default,
+                    )
+                    .clicked()
+                    {
+                        state.begin_nav("~".to_owned());
+                        let _ = sftp_tx.send(SftpCommand::GoHome);
+                    }
+                    if loader_ui::icon_button(
+                        ui,
+                        IconKind::Up,
+                        "Вверх",
+                        26.0,
+                        connected && state.current_path != "/",
+                        BtnStyle::Default,
+                    )
+                    .on_hover_text("На уровень выше (Backspace)")
+                    .clicked()
+                    {
+                        let parent = parent_remote_path(&state.current_path);
+                        state.begin_nav(parent.clone());
+                        let _ = sftp_tx.send(SftpCommand::ListDir(parent));
+                    }
+                });
+            });
+
+            // Row 2: Clickable Breadcrumbs
+            let segments = split_breadcrumbs(&state.current_path);
+            let mut crumb_nav: Option<String> = None;
+            egui::ScrollArea::horizontal()
+                .id_salt(id_salt.with("breadcrumbs_scroll"))
+                .auto_shrink([false, true])
+                .max_width(inner_w)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(17.0);
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for (idx, (label, full_path)) in segments.iter().enumerate() {
+                            let is_last = idx + 1 == segments.len();
+                            let color = if is_last {
+                                theme::TEXT_PRIMARY
+                            } else {
+                                theme::ACCENT_BLUE_HOVER
+                            };
+                            let btn = egui::Button::new(
+                                egui::RichText::new(label)
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(color),
+                            )
+                            .frame(false);
+                            if ui.add_enabled(connected, btn).clicked() && !is_last {
+                                crumb_nav = Some(full_path.clone());
+                            }
+                            if !is_last && label != "/" {
+                                ui.label(
+                                    egui::RichText::new("/")
+                                        .size(11.5)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            }
+                        }
+                    });
+                });
+            if let Some(target) = crumb_nav {
+                state.begin_nav(target.clone());
+                let _ = sftp_tx.send(SftpCommand::ListDir(target));
+            }
+
+            // Row 3: Editable Path Input + Go button
+            ui.horizontal(|ui| {
+                ui.set_min_height(28.0);
+                let go_w = 34.0;
+                let path_w = (inner_w - go_w - 6.0).max(80.0);
+                let resp = ui.add_enabled(
+                    connected,
+                    egui::TextEdit::singleline(&mut state.path_input)
+                        .font(FontId::monospace(12.0))
+                        .min_size(Vec2::new(path_w, 28.0))
+                        .desired_width(path_w)
+                        .align(Align2::LEFT_CENTER)
+                        .hint_text("/root"),
+                );
+                if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    state.path_input = state.current_path.clone();
+                    resp.surrender_focus();
+                }
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let go_clicked = ui
+                    .add_enabled(
+                        connected,
+                        theme::regular_button_sized("→", Vec2::new(go_w, 28.0)),
+                    )
+                    .on_hover_text("Перейти по указанному пути")
+                    .clicked();
+                if enter || go_clicked {
+                    let target = state.path_input.trim().to_owned();
+                    if !target.is_empty() {
+                        state.begin_nav(target.clone());
+                        let _ = sftp_tx.send(SftpCommand::ListDir(target));
+                    }
+                }
+            });
+        });
+
+    // ─── Section 2: Action Toolbar & Filter Bar ───────────────────────────────
+    let selected_entries: Vec<RemoteEntry> = state
+        .entries
+        .iter()
+        .filter(|e| state.selected_paths.contains(&e.full_path))
+        .cloned()
+        .collect();
+    let sel_count = selected_entries.len();
+    let single_entry = if sel_count == 1 {
+        selected_entries.first().cloned()
+    } else {
+        None
+    };
+
+    egui::Frame::new()
+        .fill(theme::BG_SURFACE)
+        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            let inner_w = (pane_w - 26.0).max(180.0);
+            ui.set_width(inner_w);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.set_min_height(28.0);
+                if loader_ui::icon_button(
+                    ui,
+                    IconKind::Upload,
+                    "Загрузить",
+                    28.0,
+                    connected,
+                    BtnStyle::Primary,
+                )
+                .on_hover_text("Загрузить файлы с ПК (можно также перетащить мышью)")
+                .clicked()
+                {
+                    state.spawn_upload_picker(ui.ctx().clone());
+                }
+
+                let dl_label = if sel_count > 1 {
+                    format!("Скачать ({sel_count})")
+                } else {
+                    "Скачать".to_owned()
+                };
+                if loader_ui::icon_button(
+                    ui,
+                    IconKind::Download,
+                    &dl_label,
+                    28.0,
+                    connected && sel_count > 0,
+                    BtnStyle::Default,
+                )
+                .on_hover_text("Скачать выбранные файлы или папки")
+                .clicked()
+                {
+                    if let Some(entry) = single_entry.clone() {
+                        if entry.navigates_as_dir() {
+                            state.spawn_download_dir_picker(
+                                entry.full_path,
+                                entry.name,
+                                ui.ctx().clone(),
+                            );
+                        } else {
+                            state.spawn_download_picker(
+                                entry.full_path,
+                                entry.name,
+                                ui.ctx().clone(),
+                            );
+                        }
+                    } else if sel_count > 1 {
+                        let items = selected_entries
+                            .iter()
+                            .map(|e| (e.full_path.clone(), e.navigates_as_dir()))
+                            .collect();
+                        state.spawn_download_many_picker(items, ui.ctx().clone());
+                    }
+                }
+
+                let selected_files: Vec<String> = selected_entries
+                    .iter()
+                    .filter(|e| !e.navigates_as_dir())
+                    .map(|e| e.full_path.clone())
+                    .collect();
+                if loader_ui::icon_button(
+                    ui,
+                    IconKind::Edit,
+                    "Редактор",
+                    28.0,
+                    connected && !selected_files.is_empty(),
+                    BtnStyle::Default,
+                )
+                .on_hover_text("Открыть выбранные файлы во вкладке редактора кода")
+                .clicked()
+                {
+                    actions.push(SftpUiAction::OpenInEditor(
+                        selected_files.into_iter().take(8).collect(),
+                    ));
+                }
+
+                if loader_ui::icon_button(
+                    ui,
+                    IconKind::NewFile,
+                    "Файл",
+                    28.0,
+                    connected,
+                    BtnStyle::Default,
+                )
+                .clicked()
+                {
+                    state.mkfile_name.clear();
+                    state.show_mkfile_modal = true;
+                    state.focus_modal_input = true;
+                }
+
+                if loader_ui::icon_button(
+                    ui,
+                    IconKind::NewFolder,
+                    "Папка",
+                    28.0,
+                    connected,
+                    BtnStyle::Default,
+                )
+                .clicked()
+                {
+                    state.mkdir_name.clear();
+                    state.show_mkdir_modal = true;
+                    state.focus_modal_input = true;
+                }
+
+                let arch_enabled = connected && sel_count > 0;
+                let arch_label = if sel_count > 1 {
+                    format!("Архив ({sel_count}) ▾")
+                } else {
+                    "Архив ▾".to_owned()
+                };
+                let arch_btn = loader_ui::icon_button(
+                    ui,
+                    IconKind::Archive,
+                    &arch_label,
+                    28.0,
+                    arch_enabled,
+                    BtnStyle::Default,
+                )
+                .on_hover_text("Скачать как архив или заархивировать на сервере");
+
+                if arch_enabled {
+                    let arch_items: Vec<(String, bool)> = selected_entries
+                        .iter()
+                        .map(|e| (e.full_path.clone(), e.navigates_as_dir()))
+                        .collect();
+                    let base_name = single_entry
+                        .as_ref()
+                        .map(|e| e.name.clone())
+                        .unwrap_or_else(|| format!("selected_{sel_count}"));
+
+                    egui::Popup::menu(&arch_btn).show(|ui| {
+                        if ui.button("Скачать как .zip на ПК...").clicked() {
+                            state.spawn_download_archive_picker(
+                                arch_items.clone(),
+                                base_name.clone(),
+                                ArchiveFormat::Zip,
+                                ui.ctx().clone(),
+                            );
+                            ui.close();
+                        }
+                        if ui.button("Скачать как .tar.gz на ПК...").clicked() {
+                            state.spawn_download_archive_picker(
+                                arch_items.clone(),
+                                base_name.clone(),
+                                ArchiveFormat::TarGz,
+                                ui.ctx().clone(),
+                            );
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Заархивировать на сервере (.tar.gz)").clicked() {
+                            let archive_path = join_remote_path(
+                                &state.current_path,
+                                &format!("{base_name}.tar.gz"),
+                            );
+                            if arch_items.len() == 1 {
+                                let _ = sftp_tx.send(SftpCommand::ArchiveOnServer {
+                                    remote_path: arch_items[0].0.clone(),
+                                    is_dir: arch_items[0].1,
+                                    archive_path,
+                                    format: ArchiveFormat::TarGz,
+                                });
+                            } else {
+                                let _ = sftp_tx.send(SftpCommand::ArchiveManyOnServer {
+                                    items: arch_items.clone(),
+                                    archive_path,
+                                    format: ArchiveFormat::TarGz,
+                                });
+                            }
+                            ui.close();
+                        }
+                        if ui.button("Заархивировать на сервере (.zip)").clicked() {
+                            let archive_path = join_remote_path(
+                                &state.current_path,
+                                &format!("{base_name}.zip"),
+                            );
+                            if arch_items.len() == 1 {
+                                let _ = sftp_tx.send(SftpCommand::ArchiveOnServer {
+                                    remote_path: arch_items[0].0.clone(),
+                                    is_dir: arch_items[0].1,
+                                    archive_path,
+                                    format: ArchiveFormat::Zip,
+                                });
+                            } else {
+                                let _ = sftp_tx.send(SftpCommand::ArchiveManyOnServer {
+                                    items: arch_items.clone(),
+                                    archive_path,
+                                    format: ArchiveFormat::Zip,
+                                });
+                            }
+                            ui.close();
+                        }
+                        if let Some(ref single) = single_entry
+                            && is_archive_name(&single.name)
+                        {
+                            ui.separator();
+                            if ui.button("Распаковать здесь на сервере").clicked() {
+                                let _ = sftp_tx.send(SftpCommand::ExtractOnServer {
+                                    archive_path: single.full_path.clone(),
+                                    target_dir: state.current_path.clone(),
+                                });
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+
+                if loader_ui::icon_button(
+                    ui,
+                    IconKind::Rename,
+                    "Переименовать",
+                    28.0,
+                    connected && single_entry.is_some(),
+                    BtnStyle::Default,
+                )
+                .on_hover_text("Переименовать (F2)")
+                .clicked()
+                    && let Some(entry) = single_entry.clone()
+                {
+                    state.rename_target = Some((entry.full_path, entry.name));
+                    state.focus_modal_input = true;
+                }
+
+                let del_label = if sel_count > 1 {
+                    format!("Удалить ({sel_count})")
+                } else {
+                    "Удалить".to_owned()
+                };
+                if loader_ui::icon_button(
+                    ui,
+                    IconKind::Trash,
+                    &del_label,
+                    28.0,
+                    connected && sel_count > 0,
+                    BtnStyle::Danger,
+                )
+                .on_hover_text("Удалить выбранные элементы рекурсивно (Delete)")
+                .clicked()
+                {
+                    let list = selected_entries
+                        .iter()
+                        .map(|e| (e.full_path.clone(), e.name.clone(), e.is_dir))
+                        .collect();
+                    state.delete_targets = Some(list);
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.set_min_height(26.0);
+                let has_filter = !state.filter.is_empty();
+                let reserve = if has_filter { 148.0 } else { 118.0 };
+                let filter_w = (inner_w - reserve).max(80.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.filter)
+                        .hint_text("Фильтр по имени...")
+                        .min_size(Vec2::new(filter_w, 26.0))
+                        .desired_width(filter_w)
+                        .align(Align2::LEFT_CENTER),
+                );
+                if has_filter
+                    && ui
+                        .add(theme::regular_button_sized("×", Vec2::new(26.0, 26.0)))
+                        .on_hover_text("Очистить фильтр")
+                        .clicked()
+                {
+                    state.filter.clear();
+                }
+                ui.checkbox(&mut state.show_hidden, "Скрытые (.*)");
+            });
+        });
+
+    // ─── Prepare sorted & filtered view ───────────────────────────────────────
+    let filter_lower = state.filter.trim().to_lowercase();
+    let mut visible_entries: Vec<RemoteEntry> = state
+        .entries
+        .iter()
+        .filter(|e| state.show_hidden || !e.name.starts_with('.'))
+        .filter(|e| filter_lower.is_empty() || e.name.to_lowercase().contains(&filter_lower))
+        .cloned()
+        .collect();
+
+    visible_entries.sort_by(|a, b| {
+        let dir_ord = b.navigates_as_dir().cmp(&a.navigates_as_dir());
+        if dir_ord != Ordering::Equal {
+            return dir_ord;
+        }
+        let ord = match state.sort_col {
+            SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortColumn::Size => a.size.cmp(&b.size),
+            SortColumn::Modified => a.mtime.unwrap_or(0).cmp(&b.mtime.unwrap_or(0)),
+        };
+        let ord = if state.sort_asc { ord } else { ord.reverse() };
+        if ord == Ordering::Equal {
+            a.name.to_lowercase().cmp(&b.name.to_lowercase())
+        } else {
+            ord
+        }
+    });
+    let visible_paths: Vec<String> = visible_entries.iter().map(|e| e.full_path.clone()).collect();
+
+    // ─── Keyboard navigation & Ctrl+A inside file table ───────────────────────
+    let table_focused = ui.memory(|m| m.has_focus(table_id));
+    if table_focused && connected && !state.has_open_modal() {
+        let mods = ui.input(|i| i.modifiers);
+        if ui.input(|i| i.key_pressed(Key::F5)) {
+            let cur = state.current_path.clone();
+            state.begin_nav(cur.clone());
+            let _ = sftp_tx.send(SftpCommand::ListDir(cur));
+        }
+        if ui.input(|i| i.key_pressed(Key::Backspace)) && state.current_path != "/" {
+            let parent = parent_remote_path(&state.current_path);
+            state.begin_nav(parent.clone());
+            let _ = sftp_tx.send(SftpCommand::ListDir(parent));
+        }
+        if mods.ctrl && ui.input(|i| i.key_pressed(Key::A)) {
+            state.selected_paths = visible_paths.iter().cloned().collect();
+            if let Some(first) = visible_paths.first() {
+                state.selection_anchor = Some(first.clone());
+            }
+            if let Some(last) = visible_paths.last() {
+                state.selection_cursor = Some(last.clone());
+            }
+        }
+        if !visible_entries.is_empty() {
+            if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+                let cur_idx = state
+                    .selection_cursor
+                    .as_ref()
+                    .and_then(|c| visible_paths.iter().position(|p| p == c));
+                let next_idx = cur_idx
+                    .map(|idx| (idx + 1).min(visible_paths.len() - 1))
+                    .unwrap_or(0);
+                state.apply_click_selection(&visible_paths, next_idx, false, mods.shift);
+            }
+            if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+                let cur_idx = state
+                    .selection_cursor
+                    .as_ref()
+                    .and_then(|c| visible_paths.iter().position(|p| p == c));
+                let prev_idx = cur_idx.map(|idx| idx.saturating_sub(1)).unwrap_or(0);
+                state.apply_click_selection(&visible_paths, prev_idx, false, mods.shift);
+            }
+            if ui.input(|i| i.key_pressed(Key::Enter)) && sel_count == 1
+                && let Some(sel) = single_entry.clone()
+            {
+                if sel.navigates_as_dir() {
+                    state.begin_nav(sel.full_path.clone());
+                    let _ = sftp_tx.send(SftpCommand::ListDir(sel.full_path));
+                } else if editor_ui::is_likely_text_file(&sel.name, sel.size) {
+                    actions.push(SftpUiAction::OpenInEditor(vec![sel.full_path]));
+                } else {
+                    state.spawn_download_picker(sel.full_path, sel.name, ui.ctx().clone());
+                }
+            } else if ui.input(|i| i.key_pressed(Key::F2)) && sel_count == 1
+                && let Some(sel) = single_entry.clone()
+            {
+                state.rename_target = Some((sel.full_path, sel.name));
+                state.focus_modal_input = true;
+            } else if ui.input(|i| i.key_pressed(Key::Delete)) && sel_count > 0 {
+                let list = selected_entries
+                    .iter()
+                    .map(|e| (e.full_path.clone(), e.name.clone(), e.is_dir))
+                    .collect();
+                state.delete_targets = Some(list);
+            }
+        }
+    }
+
+    // ─── Section 3: Deterministic Painted File Table ──────────────────────────
+    let status_bar_h = 28.0;
+    let table_frame_h = (ui.available_height() - status_bar_h).max(120.0);
+
+    let mut navigate_to: Option<String> = None;
+    let mut download_req: Option<(String, String)> = None;
+    let mut download_dir_req: Option<(String, String)> = None;
+    let mut download_many_req: Option<Vec<(String, bool)>> = None;
+    type DownloadArchiveReq = (Vec<(String, bool)>, String, ArchiveFormat);
+    let mut download_archive_req: Option<DownloadArchiveReq> = None;
+    let mut edit_req: Option<Vec<String>> = None;
+    let mut cd_req: Option<String> = None;
+    let mut insert_path_req: Option<String> = None;
+    let mut copy_path_req: Option<String> = None;
+    let mut rename_req: Option<(String, String)> = None;
+    let mut delete_req: Option<Vec<(String, String, bool)>> = None;
+    let mut request_table_focus = false;
+
+    let table_resp = egui::Frame::new()
+        .fill(theme::BG_TERMINAL)
+        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .inner_margin(egui::Margin::ZERO)
+        .show(ui, |ui| {
+            let table_w = (pane_w - 2.0).max(200.0);
+            ui.set_width(table_w);
+            ui.set_min_height((table_frame_h - 2.0).max(100.0));
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+            let row_w = (table_w - 12.0).max(180.0);
+            let cols = compute_columns(row_w);
+
+            // Column headers
+            let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(table_w, 26.0), Sense::hover());
+            let hdr_painter = ui.painter_at(hdr_rect);
+            hdr_painter.rect_filled(hdr_rect, 0.0, theme::BG_SURFACE);
+            hdr_painter.line_segment(
+                [
+                    Pos2::new(hdr_rect.min.x, hdr_rect.max.y - 0.5),
+                    Pos2::new(hdr_rect.max.x, hdr_rect.max.y - 0.5),
+                ],
+                Stroke::new(1.0, theme::BORDER_SUBTLE),
+            );
+
+            let hdr_font = FontId::proportional(11.5);
+            let sort_arrow = |col: SortColumn| -> &'static str {
+                if state.sort_col == col {
+                    if state.sort_asc { " ▲" } else { " ▼" }
+                } else {
+                    ""
+                }
+            };
+
+            let name_hdr_rect = Rect::from_min_size(
+                Pos2::new(hdr_rect.min.x + cols.name_x, hdr_rect.min.y),
+                Vec2::new(cols.name_w, 26.0),
+            );
+            let size_hdr_rect = Rect::from_min_size(
+                Pos2::new(hdr_rect.min.x + cols.size_x, hdr_rect.min.y),
+                Vec2::new(cols.size_w, 26.0),
+            );
+
+            let name_hdr_resp = ui.interact(name_hdr_rect, id_salt.with("hdr_name"), Sense::click());
+            let size_hdr_resp = ui.interact(size_hdr_rect, id_salt.with("hdr_size"), Sense::click());
+
+            if name_hdr_resp.hovered() {
+                hdr_painter.rect_filled(name_hdr_rect, 0.0, Color32::from_rgb(28, 36, 48));
+            }
+            if size_hdr_resp.hovered() {
+                hdr_painter.rect_filled(size_hdr_rect, 0.0, Color32::from_rgb(28, 36, 48));
+            }
+
+            hdr_painter.text(
+                Pos2::new(name_hdr_rect.min.x + 6.0, name_hdr_rect.center().y),
+                Align2::LEFT_CENTER,
+                format!("Имя{}", sort_arrow(SortColumn::Name)),
+                hdr_font.clone(),
+                if state.sort_col == SortColumn::Name {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::TEXT_MUTED
+                },
+            );
+            hdr_painter.text(
+                Pos2::new(size_hdr_rect.max.x - 8.0, size_hdr_rect.center().y),
+                Align2::RIGHT_CENTER,
+                format!("Размер{}", sort_arrow(SortColumn::Size)),
+                hdr_font.clone(),
+                if state.sort_col == SortColumn::Size {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::TEXT_MUTED
+                },
+            );
+            if cols.perms_w > 0.0 {
+                let perms_hdr_rect = Rect::from_min_size(
+                    Pos2::new(hdr_rect.min.x + cols.perms_x, hdr_rect.min.y),
+                    Vec2::new(cols.perms_w, 26.0),
+                );
+                hdr_painter.text(
+                    Pos2::new(perms_hdr_rect.min.x + 6.0, perms_hdr_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "Права",
+                    hdr_font.clone(),
+                    theme::TEXT_MUTED,
+                );
+            }
+            if cols.mtime_w > 0.0 {
+                let mtime_hdr_rect = Rect::from_min_size(
+                    Pos2::new(hdr_rect.min.x + cols.mtime_x, hdr_rect.min.y),
+                    Vec2::new(cols.mtime_w, 26.0),
+                );
+                let mtime_hdr_resp =
+                    ui.interact(mtime_hdr_rect, id_salt.with("hdr_mtime"), Sense::click());
+                if mtime_hdr_resp.hovered() {
+                    hdr_painter.rect_filled(mtime_hdr_rect, 0.0, Color32::from_rgb(28, 36, 48));
+                }
+                hdr_painter.text(
+                    Pos2::new(mtime_hdr_rect.min.x + 6.0, mtime_hdr_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    format!("Изменён{}", sort_arrow(SortColumn::Modified)),
+                    hdr_font,
+                    if state.sort_col == SortColumn::Modified {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::TEXT_MUTED
+                    },
+                );
+                if mtime_hdr_resp.clicked() {
+                    state.toggle_sort(SortColumn::Modified);
+                }
+            }
+
+            if name_hdr_resp.clicked() {
+                state.toggle_sort(SortColumn::Name);
+            }
+            if size_hdr_resp.clicked() {
+                state.toggle_sort(SortColumn::Size);
+            }
+
+            // Scrollable rows
+            let scroll_h = (table_frame_h - 28.0).max(80.0);
+            let row_h = 27.0;
+            let name_font = FontId::proportional(13.0);
+            let mono_font = FontId::monospace(11.5);
+            let click_mods = ui.input(|i| i.modifiers);
+
+            egui::ScrollArea::vertical()
+                .id_salt(id_salt.with("sftp_scroll"))
+                .max_height(scroll_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                    let mut visual_row = 0usize;
+
+                    // Parent directory ".." row
+                    if state.current_path != "/" {
+                        let (rrect, rresp) =
+                            ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+                        let p = ui.painter_at(rrect);
+                        if rresp.hovered() {
+                            p.rect_filled(rrect, 0.0, Color32::from_rgb(26, 35, 48));
+                        }
+                        paint_folder_icon(
+                            &p,
+                            Rect::from_min_size(
+                                Pos2::new(rrect.min.x + cols.icon_x, rrect.min.y),
+                                Vec2::new(cols.icon_w, row_h),
+                            ),
+                            theme::ACCENT_BLUE_HOVER,
+                        );
+                        p.text(
+                            Pos2::new(rrect.min.x + cols.name_x + 6.0, rrect.center().y),
+                            Align2::LEFT_CENTER,
+                            "..",
+                            name_font.clone(),
+                            theme::TEXT_PRIMARY,
+                        );
+                        if rresp.clicked() {
+                            request_table_focus = true;
+                        }
+                        if rresp.double_clicked() && connected {
+                            navigate_to = Some(parent_remote_path(&state.current_path));
+                        }
+                        visual_row += 1;
+                    }
+
+                    for (entry_idx, entry) in visible_entries.iter().enumerate() {
+                        let (rrect, rresp) = ui
+                            .allocate_exact_size(Vec2::new(row_w, row_h), Sense::click_and_drag());
+                        let is_selected = state.selected_paths.contains(&entry.full_path);
+                        let p = ui.painter_at(rrect);
+
+                        if is_selected {
+                            // Sleek blue selection highlight matching mockup
+                            p.rect_filled(
+                                rrect,
+                                0.0,
+                                Color32::from_rgba_unmultiplied(37, 99, 235, 72),
+                            );
+                            p.rect_filled(
+                                Rect::from_min_size(rrect.min, Vec2::new(3.0, row_h)),
+                                0.0,
+                                theme::ACCENT_BLUE_HOVER,
+                            );
+                        } else if rresp.hovered() {
+                            p.rect_filled(rrect, 0.0, Color32::from_rgb(24, 33, 46));
+                        } else if visual_row % 2 == 1 {
+                            p.rect_filled(rrect, 0.0, Color32::from_rgb(11, 15, 22));
+                        }
+
+                        let icon_rect = Rect::from_min_size(
+                            Pos2::new(rrect.min.x + cols.icon_x, rrect.min.y),
+                            Vec2::new(cols.icon_w, row_h),
+                        );
+                        if entry.navigates_as_dir() {
+                            let icon_color = if entry.is_symlink {
+                                theme::ACCENT_AMBER
+                            } else {
+                                theme::ACCENT_BLUE_HOVER
+                            };
+                            paint_folder_icon(&p, icon_rect, icon_color);
+                        } else if is_audio_name(&entry.name) {
+                            paint_music_icon(&p, icon_rect, theme::ACCENT_PURPLE);
+                        } else {
+                            let is_exec = entry.permissions_str.contains('x');
+                            let icon_color = if entry.is_symlink || is_archive_name(&entry.name) {
+                                theme::ACCENT_AMBER
+                            } else if is_exec {
+                                theme::ACCENT_EMERALD
+                            } else {
+                                theme::TEXT_MUTED
+                            };
+                            paint_file_icon(&p, icon_rect, icon_color);
+                        }
+
+                        let name_rect = Rect::from_min_size(
+                            Pos2::new(rrect.min.x + cols.name_x, rrect.min.y),
+                            Vec2::new(cols.name_w, row_h),
+                        );
+                        let name_color = if is_selected {
+                            Color32::WHITE
+                        } else if entry.navigates_as_dir() {
+                            Color32::from_rgb(147, 197, 253)
+                        } else if entry.is_symlink {
+                            theme::ACCENT_AMBER
+                        } else {
+                            theme::TEXT_PRIMARY
+                        };
+                        let name_clip = p.with_clip_rect(name_rect.shrink2(Vec2::new(4.0, 0.0)));
+                        name_clip.text(
+                            Pos2::new(name_rect.min.x + 6.0, name_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &entry.name,
+                            name_font.clone(),
+                            name_color,
+                        );
+
+                        let size_rect = Rect::from_min_size(
+                            Pos2::new(rrect.min.x + cols.size_x, rrect.min.y),
+                            Vec2::new(cols.size_w, row_h),
+                        );
+                        let size_str = if entry.is_dir {
+                            "—".to_owned()
+                        } else {
+                            format_size(entry.size)
+                        };
+                        p.text(
+                            Pos2::new(size_rect.max.x - 8.0, size_rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            size_str,
+                            mono_font.clone(),
+                            if is_selected {
+                                Color32::from_rgb(191, 219, 254)
+                            } else {
+                                theme::TEXT_MUTED
+                            },
+                        );
+
+                        if cols.perms_w > 0.0 {
+                            let perms_rect = Rect::from_min_size(
+                                Pos2::new(rrect.min.x + cols.perms_x, rrect.min.y),
+                                Vec2::new(cols.perms_w, row_h),
+                            );
+                            p.text(
+                                Pos2::new(perms_rect.min.x + 6.0, perms_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                &entry.permissions_str,
+                                mono_font.clone(),
+                                theme::TEXT_MUTED,
+                            );
+                        }
+
+                        if cols.mtime_w > 0.0 {
+                            let mtime_rect = Rect::from_min_size(
+                                Pos2::new(rrect.min.x + cols.mtime_x, rrect.min.y),
+                                Vec2::new(cols.mtime_w, row_h),
+                            );
+                            p.text(
+                                Pos2::new(mtime_rect.min.x + 6.0, mtime_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                format_mtime(entry.mtime),
+                                mono_font.clone(),
+                                theme::TEXT_MUTED,
+                            );
+                        }
+
+                        // Interactions: multi-select click, right-click, double-click, outbound drag!
+                        if rresp.clicked() {
+                            state.apply_click_selection(
+                                &visible_paths,
+                                entry_idx,
+                                click_mods.ctrl,
+                                click_mods.shift,
+                            );
+                            request_table_focus = true;
+                        }
+                        if rresp.secondary_clicked() {
+                            if !state.selected_paths.contains(&entry.full_path) {
+                                state.apply_click_selection(&visible_paths, entry_idx, false, false);
+                            }
+                            request_table_focus = true;
+                        }
+                        if rresp.drag_started_by(egui::PointerButton::Primary)
+                            && let Some(pos) = ui.input(|i| i.pointer.press_origin())
+                        {
+                            if !state.selected_paths.contains(&entry.full_path) {
+                                state.apply_click_selection(&visible_paths, entry_idx, false, false);
+                            }
+                            state.drag_origin = Some((entry.full_path.clone(), pos));
+                        }
+                        if connected
+                            && rresp.dragged_by(egui::PointerButton::Primary)
+                            && let Some((ref drag_path, origin)) = state.drag_origin
+                            && drag_path == &entry.full_path
+                            && let Some(cur) = ui.input(|i| i.pointer.interact_pos())
+                            && cur.distance(origin) >= 16.0
+                        {
+                            state.drag_origin = None;
+                            let items: Vec<OutboundDragItem> = visible_entries
+                                .iter()
+                                .filter(|e| state.selected_paths.contains(&e.full_path))
+                                .map(|e| OutboundDragItem {
+                                    remote_path: e.full_path.clone(),
+                                    display_name: e.name.clone(),
+                                    is_dir: e.navigates_as_dir(),
+                                })
+                                .collect();
+                            if !items.is_empty() {
+                                actions.push(SftpUiAction::StartOutboundDrag(OutboundDragRequest {
+                                    items,
+                                }));
+                            }
+                        }
+                        if rresp.double_clicked() && connected {
+                            if entry.navigates_as_dir() {
+                                navigate_to = Some(entry.full_path.clone());
+                            } else if editor_ui::is_likely_text_file(&entry.name, entry.size) {
+                                edit_req = Some(vec![entry.full_path.clone()]);
+                            } else {
+                                download_req = Some((entry.full_path.clone(), entry.name.clone()));
+                            }
+                        }
+
+                        let ctx_selected_count = state.selected_paths.len();
+                        let ctx_multi =
+                            ctx_selected_count > 1 && state.selected_paths.contains(&entry.full_path);
+
+                        rresp.context_menu(|ui| {
+                            if ctx_multi {
+                                let multi_entries: Vec<RemoteEntry> = visible_entries
+                                    .iter()
+                                    .filter(|e| state.selected_paths.contains(&e.full_path))
+                                    .cloned()
+                                    .collect();
+                                let multi_items: Vec<(String, bool)> = multi_entries
+                                    .iter()
+                                    .map(|e| (e.full_path.clone(), e.navigates_as_dir()))
+                                    .collect();
+                                let n = multi_entries.len();
+
+                                if ui.button(format!("Скачать выбранные ({n}) в папку...")).clicked() {
+                                    download_many_req = Some(multi_items.clone());
+                                    ui.close();
+                                }
+                                let files_only: Vec<String> = multi_entries
+                                    .iter()
+                                    .filter(|e| !e.navigates_as_dir())
+                                    .map(|e| e.full_path.clone())
+                                    .collect();
+                                if !files_only.is_empty()
+                                    && ui
+                                        .button(format!(
+                                            "Открыть в редакторе ({} ф.)",
+                                            files_only.len()
+                                        ))
+                                        .clicked()
+                                {
+                                    edit_req = Some(files_only.into_iter().take(8).collect());
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button(format!("Скачать выбранные ({n}) как .zip...")).clicked() {
+                                    download_archive_req = Some((
+                                        multi_items.clone(),
+                                        format!("selected_{n}"),
+                                        ArchiveFormat::Zip,
+                                    ));
+                                    ui.close();
+                                }
+                                if ui.button(format!("Скачать выбранные ({n}) как .tar.gz...")).clicked() {
+                                    download_archive_req = Some((
+                                        multi_items.clone(),
+                                        format!("selected_{n}"),
+                                        ArchiveFormat::TarGz,
+                                    ));
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(format!("Заархивировать на сервере (.tar.gz) ({n})"))
+                                    .clicked()
+                                {
+                                    let archive_path = join_remote_path(
+                                        &state.current_path,
+                                        &format!("selected_{n}.tar.gz"),
+                                    );
+                                    let _ = sftp_tx.send(SftpCommand::ArchiveManyOnServer {
+                                        items: multi_items.clone(),
+                                        archive_path,
+                                        format: ArchiveFormat::TarGz,
+                                    });
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(format!("Заархивировать на сервере (.zip) ({n})"))
+                                    .clicked()
+                                {
+                                    let archive_path = join_remote_path(
+                                        &state.current_path,
+                                        &format!("selected_{n}.zip"),
+                                    );
+                                    let _ = sftp_tx.send(SftpCommand::ArchiveManyOnServer {
+                                        items: multi_items,
+                                        archive_path,
+                                        format: ArchiveFormat::Zip,
+                                    });
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button(format!("Удалить выбранные ({n})")).clicked() {
+                                    delete_req = Some(
+                                        multi_entries
+                                            .iter()
+                                            .map(|e| {
+                                                (e.full_path.clone(), e.name.clone(), e.is_dir)
+                                            })
+                                            .collect(),
+                                    );
+                                    ui.close();
+                                }
+                                return;
+                            }
+
+                            if entry.navigates_as_dir() {
+                                if ui.button("Открыть папку").clicked() {
+                                    navigate_to = Some(entry.full_path.clone());
+                                    ui.close();
+                                }
+                                if ui.button("Скачать папку на ПК...").clicked() {
+                                    download_dir_req =
+                                        Some((entry.full_path.clone(), entry.name.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Перейти сюда в SSH консоли (cd)").clicked() {
+                                    cd_req = Some(entry.full_path.clone());
+                                    ui.close();
+                                }
+                            } else {
+                                if ui.button("Открыть в редакторе кода").clicked() {
+                                    edit_req = Some(vec![entry.full_path.clone()]);
+                                    ui.close();
+                                }
+                                if ui.button("Скачать файл...").clicked() {
+                                    download_req =
+                                        Some((entry.full_path.clone(), entry.name.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Открыть папку файла в SSH (cd)").clicked() {
+                                    cd_req = Some(parent_remote_path(&entry.full_path));
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Скачать как .zip на ПК...").clicked() {
+                                download_archive_req = Some((
+                                    vec![(entry.full_path.clone(), entry.navigates_as_dir())],
+                                    entry.name.clone(),
+                                    ArchiveFormat::Zip,
+                                ));
+                                ui.close();
+                            }
+                            if ui.button("Скачать как .tar.gz на ПК...").clicked() {
+                                download_archive_req = Some((
+                                    vec![(entry.full_path.clone(), entry.navigates_as_dir())],
+                                    entry.name.clone(),
+                                    ArchiveFormat::TarGz,
+                                ));
+                                ui.close();
+                            }
+                            if ui.button("Заархивировать на сервере (.tar.gz)").clicked() {
+                                let archive_path =
+                                    format!("{}.tar.gz", entry.full_path.trim_end_matches('/'));
+                                let _ = sftp_tx.send(SftpCommand::ArchiveOnServer {
+                                    remote_path: entry.full_path.clone(),
+                                    is_dir: entry.navigates_as_dir(),
+                                    archive_path,
+                                    format: ArchiveFormat::TarGz,
+                                });
+                                ui.close();
+                            }
+                            if ui.button("Заархивировать на сервере (.zip)").clicked() {
+                                let archive_path =
+                                    format!("{}.zip", entry.full_path.trim_end_matches('/'));
+                                let _ = sftp_tx.send(SftpCommand::ArchiveOnServer {
+                                    remote_path: entry.full_path.clone(),
+                                    is_dir: entry.navigates_as_dir(),
+                                    archive_path,
+                                    format: ArchiveFormat::Zip,
+                                });
+                                ui.close();
+                            }
+                            if is_archive_name(&entry.name)
+                                && ui.button("Распаковать здесь на сервере").clicked()
+                            {
+                                let _ = sftp_tx.send(SftpCommand::ExtractOnServer {
+                                    archive_path: entry.full_path.clone(),
+                                    target_dir: state.current_path.clone(),
+                                });
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Вставить путь в SSH консоль").clicked() {
+                                insert_path_req = Some(entry.full_path.clone());
+                                ui.close();
+                            }
+                            if ui.button("Скопировать полный путь").clicked() {
+                                copy_path_req = Some(entry.full_path.clone());
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Переименовать (F2)").clicked() {
+                                rename_req = Some((entry.full_path.clone(), entry.name.clone()));
+                                ui.close();
+                            }
+                            if ui.button("Удалить (Del)").clicked() {
+                                delete_req = Some(vec![(
+                                    entry.full_path.clone(),
+                                    entry.name.clone(),
+                                    entry.is_dir,
+                                )]);
+                                ui.close();
+                            }
+                        });
+
+                        visual_row += 1;
+                    }
+
+                    if visible_entries.is_empty() && !state.loading {
+                        ui.add_space(28.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("Папка пуста или ничего не найдено")
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        });
+                    }
+                });
+        })
+        .response;
+
+    // Register `table_id` directly in used_ids so egui preserves SFTP keyboard focus across frames.
+    let table_focus_resp = ui.interact(
+        table_resp.rect,
+        table_id,
+        Sense::focusable_noninteractive(),
+    );
+    if request_table_focus {
+        table_focus_resp.request_focus();
+    }
+
+    // Blurred folder-switching loading overlay (Circle or Bar animation)
+    let folder_alpha = state.folder_loader_alpha();
+    if folder_alpha > 0.01 {
+        let sub = if state.loading_target.is_empty() {
+            None
+        } else {
+            Some(state.loading_target.as_str())
+        };
+        loader_ui::paint_blurred_loader(
+            ui,
+            table_resp.rect,
+            folder_alpha,
+            settings.loading_style,
+            settings.blur_backdrop,
+            "Загрузка каталога...",
+            sub,
+            None,
+        );
+    }
+
+    // Drag-and-drop upload from Windows Explorer
+    if connected {
+        let (is_hovering_files, dropped_files) = ui.ctx().input(|i| {
+            (
+                !i.raw.hovered_files.is_empty(),
+                i.raw.dropped_files.clone(),
+            )
+        });
+        if is_hovering_files {
+            let p = ui.painter_at(table_resp.rect);
+            p.rect_filled(
+                table_resp.rect.shrink(4.0),
+                CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(37, 99, 235, 42),
+            );
+            p.rect_stroke(
+                table_resp.rect.shrink(4.0),
+                CornerRadius::same(8),
+                Stroke::new(2.0, theme::ACCENT_BLUE_HOVER),
+                egui::StrokeKind::Inside,
+            );
+            p.text(
+                table_resp.rect.center(),
+                Align2::CENTER_CENTER,
+                "Отпустите файлы для загрузки на сервер",
+                FontId::proportional(15.0),
+                Color32::WHITE,
+            );
+        }
+        if !dropped_files.is_empty() {
+            for f in dropped_files {
+                let local_path = f.path();
+                if local_path.is_file()
+                    && let Some(name) =
+                        local_path.file_name().map(|n| n.to_string_lossy().into_owned())
+                {
+                    let remote_path = join_remote_path(&state.current_path, &name);
+                    let _ = sftp_tx.send(SftpCommand::Upload {
+                        local_path: local_path.to_path_buf(),
+                        remote_path,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(dir) = navigate_to {
+        state.begin_nav(dir.clone());
+        let _ = sftp_tx.send(SftpCommand::ListDir(dir));
+    }
+    if let Some(paths) = edit_req {
+        actions.push(SftpUiAction::OpenInEditor(paths));
+    }
+    if let Some((remote_path, file_name)) = download_req {
+        state.spawn_download_picker(remote_path, file_name, ui.ctx().clone());
+    }
+    if let Some((remote_dir, folder_name)) = download_dir_req {
+        state.spawn_download_dir_picker(remote_dir, folder_name, ui.ctx().clone());
+    }
+    if let Some(items) = download_many_req {
+        state.spawn_download_many_picker(items, ui.ctx().clone());
+    }
+    if let Some((items, base, format)) = download_archive_req {
+        state.spawn_download_archive_picker(items, base, format, ui.ctx().clone());
+    }
+    if ui.input(|i| !i.pointer.primary_down()) {
+        state.drag_origin = None;
+    }
+    if let Some(dir) = cd_req {
+        let cmd = format!("cd {}\r", shell_quote_single(&dir));
+        let _ = pty_tx.send(PtyCommand::Write(cmd.into_bytes()));
+    }
+    if let Some(path) = insert_path_req {
+        let cmd = format!("{} ", shell_quote_single(&path));
+        let _ = pty_tx.send(PtyCommand::Write(cmd.into_bytes()));
+    }
+    if let Some(path) = copy_path_req {
+        ui.ctx().copy_text(path);
+        state.last_notice = Some("Путь скопирован в буфер обмена".to_owned());
+    }
+    if let Some(target) = rename_req {
+        state.rename_target = Some(target);
+        state.focus_modal_input = true;
+    }
+    if let Some(targets) = delete_req {
+        state.delete_targets = Some(targets);
+    }
+
+    // ─── Section 4: Bottom Status / Progress Bar Matching Mockup ──────────────
+    egui::Frame::new()
+        .fill(theme::BG_TITLEBAR)
+        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .corner_radius(CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 10,
+            se: 10,
+        })
+        .inner_margin(egui::Margin::symmetric(12, 5))
+        .show(ui, |ui| {
+            let inner_w = (pane_w - 26.0).max(180.0);
+            ui.set_width(inner_w);
+            ui.horizontal(|ui| {
+                ui.set_min_height(18.0);
+                if let Some(ref tr) = state.transfer {
+                    let frac = if tr.total_bytes > 0 {
+                        (tr.done_bytes as f32 / tr.total_bytes as f32).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let txt = if tr.total_bytes > 0 {
+                        format!(
+                            "{} ({} / {})",
+                            tr.label,
+                            format_size(tr.done_bytes),
+                            format_size(tr.total_bytes)
+                        )
+                    } else {
+                        format!("{} ({})", tr.label, format_size(tr.done_bytes))
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(inner_w)
+                            .text(txt)
+                            .animate(true),
+                    );
+                } else if let Some(ref err) = state.last_error {
+                    ui.label(
+                        egui::RichText::new(err)
+                            .color(theme::ACCENT_RED)
+                            .size(11.5),
+                    );
+                } else if let Some(ref note) = state.last_notice {
+                    ui.label(
+                        egui::RichText::new(note)
+                            .color(theme::ACCENT_EMERALD)
+                            .size(11.5),
+                    );
+                } else {
+                    let mut parts = vec![format!(
+                        "Показано: {} из {}",
+                        visible_entries.len(),
+                        state.entries.len()
+                    )];
+                    if sel_count == 1 {
+                        let e = &selected_entries[0];
+                        if e.navigates_as_dir() {
+                            parts.push("Выбрана 1 папка".to_owned());
+                        } else {
+                            parts.push(format!("Выбран 1 файл ({})", format_size(e.size)));
+                        }
+                    } else if sel_count > 1 {
+                        let total_sz: u64 = selected_entries
+                            .iter()
+                            .filter(|e| !e.navigates_as_dir())
+                            .map(|e| e.size)
+                            .sum();
+                        parts.push(format!(
+                            "Выбрано: {sel_count} ({})",
+                            format_size(total_sz)
+                        ));
+                    }
+                    if let Some(free) = state.disk_free_bytes {
+                        parts.push(format!("Свободно: {}", format_size(free)));
+                    }
+                    ui.label(
+                        egui::RichText::new(parts.join("  •  "))
+                            .color(theme::TEXT_MUTED)
+                            .size(11.5),
+                    );
+                }
+            });
+        });
+
+    ui.spacing_mut().item_spacing.y = prev_spacing_y;
+
+    // ─── Modals: mkfile / mkdir / rename / delete ─────────────────────────────
+    if state.show_mkfile_modal {
+        let modal = egui::Modal::new(id_salt.with("mkfile_modal")).show(ui.ctx(), |ui| {
+            ui.set_min_width(320.0);
+            ui.heading("Новый файл");
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(format!("Внутри: {}", state.current_path))
+                    .color(theme::TEXT_MUTED)
+                    .size(12.0),
+            );
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut state.mkfile_name)
+                    .hint_text("Например: config.yaml или script.sh")
+                    .min_size(Vec2::new(300.0, 26.0))
+                    .desired_width(300.0)
+                    .align(Align2::LEFT_CENTER),
+            );
+            if state.focus_modal_input {
+                resp.request_focus();
+                state.focus_modal_input = false;
+            }
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(theme::regular_button_sized("Отмена", Vec2::new(84.0, 28.0)))
+                    .clicked()
+                {
+                    state.show_mkfile_modal = false;
+                }
+                if (ui
+                    .add(theme::primary_button_sized("Создать и открыть", Vec2::new(0.0, 28.0)))
+                    .clicked()
+                    || enter)
+                    && !state.mkfile_name.trim().is_empty()
+                {
+                    let new_path = join_remote_path(&state.current_path, state.mkfile_name.trim());
+                    let _ = sftp_tx.send(SftpCommand::CreateEmptyFile {
+                        remote_path: new_path,
+                        open_in_editor: true,
+                    });
+                    state.show_mkfile_modal = false;
+                }
+            });
+        });
+        if modal.should_close() {
+            state.show_mkfile_modal = false;
+            state.focus_modal_input = false;
+        }
+    }
+
+    if state.show_mkdir_modal {
+        let modal = egui::Modal::new(id_salt.with("mkdir_modal")).show(ui.ctx(), |ui| {
+            ui.set_min_width(320.0);
+            ui.heading("Новая папка");
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(format!("Внутри: {}", state.current_path))
+                    .color(theme::TEXT_MUTED)
+                    .size(12.0),
+            );
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut state.mkdir_name)
+                    .hint_text("Название папки")
+                    .min_size(Vec2::new(300.0, 26.0))
+                    .desired_width(300.0)
+                    .align(Align2::LEFT_CENTER),
+            );
+            if state.focus_modal_input {
+                resp.request_focus();
+                state.focus_modal_input = false;
+            }
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(theme::regular_button_sized("Отмена", Vec2::new(84.0, 28.0)))
+                    .clicked()
+                {
+                    state.show_mkdir_modal = false;
+                }
+                if (ui
+                    .add(theme::primary_button_sized("Создать", Vec2::new(96.0, 28.0)))
+                    .clicked()
+                    || enter)
+                    && !state.mkdir_name.trim().is_empty()
+                {
+                    let new_path = join_remote_path(&state.current_path, state.mkdir_name.trim());
+                    let _ = sftp_tx.send(SftpCommand::CreateDir(new_path));
+                    state.show_mkdir_modal = false;
+                }
+            });
+        });
+        if modal.should_close() {
+            state.show_mkdir_modal = false;
+            state.focus_modal_input = false;
+        }
+    }
+
+    if let Some((old_path, mut new_name)) = state.rename_target.take() {
+        let mut keep_open = true;
+        let modal = egui::Modal::new(id_salt.with("rename_modal")).show(ui.ctx(), |ui| {
+            ui.set_min_width(320.0);
+            ui.heading("Переименовать");
+            ui.add_space(6.0);
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut new_name)
+                    .min_size(Vec2::new(300.0, 26.0))
+                    .desired_width(300.0)
+                    .align(Align2::LEFT_CENTER),
+            );
+            if state.focus_modal_input {
+                resp.request_focus();
+                state.focus_modal_input = false;
+            }
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(theme::regular_button_sized("Отмена", Vec2::new(84.0, 28.0)))
+                    .clicked()
+                {
+                    keep_open = false;
+                }
+                if (ui
+                    .add(theme::primary_button_sized("Сохранить", Vec2::new(96.0, 28.0)))
+                    .clicked()
+                    || enter)
+                    && !new_name.trim().is_empty()
+                {
+                    let parent = parent_remote_path(&old_path);
+                    let new_path = join_remote_path(&parent, new_name.trim());
+                    let _ = sftp_tx.send(SftpCommand::Rename {
+                        old_path: old_path.clone(),
+                        new_path,
+                    });
+                    keep_open = false;
+                }
+            });
+        });
+        if keep_open && !modal.should_close() {
+            state.rename_target = Some((old_path, new_name));
+        } else {
+            state.focus_modal_input = false;
+        }
+    }
+
+    if let Some(targets) = state.delete_targets.take() {
+        let mut keep_open = true;
+        let modal = egui::Modal::new(id_salt.with("delete_modal")).show(ui.ctx(), |ui| {
+            ui.set_min_width(340.0);
+            ui.heading("Подтверждение удаления");
+            ui.add_space(6.0);
+            if targets.len() == 1 {
+                let (ref full_path, ref name, is_dir) = targets[0];
+                let msg = if is_dir {
+                    format!("Удалить папку «{name}» вместе со всем содержимым?")
+                } else {
+                    format!("Удалить файл «{name}»?")
+                };
+                ui.label(msg);
+                ui.label(
+                    egui::RichText::new(full_path)
+                        .monospace()
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                );
+            } else {
+                ui.label(format!(
+                    "Удалить выбранные элементы ({} шт.) безвозвратно?",
+                    targets.len()
+                ));
+                for (_, name, is_dir) in targets.iter().take(6) {
+                    let kind = if *is_dir { "[DIR]" } else { "[FILE]" };
+                    ui.label(
+                        egui::RichText::new(format!("  {kind} {name}"))
+                            .monospace()
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+                if targets.len() > 6 {
+                    ui.label(
+                        egui::RichText::new(format!("  ...и ещё {}", targets.len() - 6))
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(theme::regular_button_sized("Отмена", Vec2::new(84.0, 28.0)))
+                    .clicked()
+                {
+                    keep_open = false;
+                }
+                if ui
+                    .add(theme::danger_button_sized("Удалить", Vec2::new(96.0, 28.0)))
+                    .clicked()
+                {
+                    let batch: Vec<(String, bool)> = targets
+                        .iter()
+                        .map(|(p, _, is_dir)| (p.clone(), *is_dir))
+                        .collect();
+                    let _ = sftp_tx.send(SftpCommand::DeleteMany(batch));
+                    keep_open = false;
+                }
+            });
+        });
+        if keep_open && !modal.should_close() {
+            state.delete_targets = Some(targets);
+        }
+    }
+
+    actions
+}
+
+fn is_archive_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar")
+        || lower.ends_with(".zip")
+}
+
+fn is_audio_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with(".mp3")
+        || lower.ends_with(".wav")
+        || lower.ends_with(".flac")
+        || lower.ends_with(".ogg")
+        || lower.ends_with(".m4a")
+}
+
+fn paint_folder_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let w = 14.0;
+    let h = 11.0;
+    let top = c.y - h * 0.5;
+    let left = c.x - w * 0.5;
+
+    painter.rect_filled(
+        Rect::from_min_size(Pos2::new(left, top), Vec2::new(6.0, 3.0)),
+        CornerRadius {
+            nw: 1,
+            ne: 1,
+            sw: 0,
+            se: 0,
+        },
+        color,
+    );
+    painter.rect_filled(
+        Rect::from_min_size(Pos2::new(left, top + 2.0), Vec2::new(w, h - 2.0)),
+        CornerRadius::same(2),
+        color,
+    );
+}
+
+fn paint_file_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let w = 10.5;
+    let h = 13.0;
+    let body = Rect::from_center_size(c, Vec2::new(w, h));
+    painter.rect_stroke(
+        body,
+        CornerRadius::same(1),
+        Stroke::new(1.2, color),
+        egui::StrokeKind::Inside,
+    );
+    for dy in [-2.5, 0.5, 3.5] {
+        painter.line_segment(
+            [
+                Pos2::new(body.min.x + 2.2, c.y + dy),
+                Pos2::new(body.max.x - 2.2, c.y + dy),
+            ],
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 170),
+            ),
+        );
+    }
+}
+
+fn paint_music_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let s = Stroke::new(1.3, color);
+    painter.circle_filled(Pos2::new(c.x - 2.8, c.y + 3.5), 2.1, color);
+    painter.circle_filled(Pos2::new(c.x + 3.0, c.y + 2.3), 2.1, color);
+    painter.line_segment([Pos2::new(c.x - 1.0, c.y + 3.2), Pos2::new(c.x - 1.0, c.y - 4.0)], s);
+    painter.line_segment([Pos2::new(c.x + 4.8, c.y + 2.0), Pos2::new(c.x + 4.8, c.y - 5.0)], s);
+    painter.line_segment([Pos2::new(c.x - 1.0, c.y - 4.0), Pos2::new(c.x + 4.8, c.y - 5.0)], Stroke::new(1.8, color));
+}
+
+pub fn split_breadcrumbs(path: &str) -> Vec<(String, String)> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return vec![("/".to_owned(), "/".to_owned())];
+    }
+    let mut result = vec![("/".to_owned(), "/".to_owned())];
+    let mut acc = String::new();
+    for part in trimmed.split('/').filter(|s| !s.is_empty()) {
+        acc.push('/');
+        acc.push_str(part);
+        result.push((part.to_owned(), acc.clone()));
+    }
+    result
+}
+
+pub fn format_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_mtime(mtime: Option<u32>) -> String {
+    let Some(ts) = mtime else {
+        return "—".to_owned();
+    };
+    let Some(dt_utc) = DateTime::<Utc>::from_timestamp(ts as i64, 0) else {
+        return "—".to_owned();
+    };
+    let local: DateTime<Local> = dt_utc.into();
+    local.format("%Y-%m-%d %H:%M").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_never_overflow_available_width() {
+        for width in [260.0, 360.0, 460.0, 560.0, 800.0] {
+            let cols = compute_columns(width);
+            let total = cols.icon_w + cols.name_w + cols.size_w + cols.perms_w + cols.mtime_w;
+            assert!(
+                total <= width + 0.01,
+                "columns sum {total} exceeded width {width}"
+            );
+            assert!(cols.name_w >= 80.0);
+        }
+    }
+
+    #[test]
+    fn breadcrumbs_parse_cleanly() {
+        assert_eq!(split_breadcrumbs("/"), vec![("/".into(), "/".into())]);
+        assert_eq!(
+            split_breadcrumbs("/var/log/nginx"),
+            vec![
+                ("/".into(), "/".into()),
+                ("var".into(), "/var".into()),
+                ("log".into(), "/var/log".into()),
+                ("nginx".into(), "/var/log/nginx".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_selection_ctrl_and_shift_ranges() {
+        let mut st = SftpPaneState::default();
+        let paths: Vec<String> = (0..5).map(|i| format!("/f{i}")).collect();
+
+        // Plain click selects item 1
+        st.apply_click_selection(&paths, 1, false, false);
+        assert_eq!(st.selected_paths.len(), 1);
+        assert!(st.selected_paths.contains("/f1"));
+
+        // Shift+click on item 3 selects 1..=3
+        st.apply_click_selection(&paths, 3, false, true);
+        assert_eq!(st.selected_paths.len(), 3);
+        assert!(st.selected_paths.contains("/f1"));
+        assert!(st.selected_paths.contains("/f2"));
+        assert!(st.selected_paths.contains("/f3"));
+
+        // Ctrl+click toggles item 2 off and item 4 on
+        st.apply_click_selection(&paths, 2, true, false);
+        assert!(!st.selected_paths.contains("/f2"));
+        st.apply_click_selection(&paths, 4, true, false);
+        assert!(st.selected_paths.contains("/f4"));
+        assert_eq!(st.selected_paths.len(), 3);
+    }
+}

@@ -1,0 +1,584 @@
+use crate::settings::LoadingStyle;
+use crate::theme;
+use eframe::egui::{
+    self, Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Stroke,
+    TextureHandle, TextureOptions, Vec2,
+};
+use std::f32::consts::TAU;
+
+fn frosted_noise_texture(ctx: &egui::Context) -> TextureHandle {
+    let key = egui::Id::unique("rct_frosted_noise_tex");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<TextureHandle>(key)) {
+        return tex;
+    }
+    let size = 64usize;
+    let mut pixels = Vec::with_capacity(size * size);
+    let mut state = 0x9E37_79B9u32;
+    for y in 0..size {
+        for x in 0..size {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let n = (state & 0xFF) as u8;
+            // Soft cool blue-white frost micro-grain with diagonal subtle sheen
+            let sheen = (((x + y) % 16) as u8).saturating_mul(2);
+            let lum = 180u8.saturating_add(n / 4).saturating_add(sheen / 2);
+            let a = 18u8.saturating_add(n / 10);
+            pixels.push(Color32::from_rgba_unmultiplied(
+                lum.saturating_sub(14),
+                lum.saturating_sub(6),
+                lum,
+                a,
+            ));
+        }
+    }
+    let img = ColorImage::new([size, size], pixels);
+    let tex = ctx.load_texture("rct_frosted_noise", img, TextureOptions::LINEAR_REPEAT);
+    ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
+    tex
+}
+
+/// Paint a frosted/blurred loading overlay over `rect` with either Circle or Bar animation.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_blurred_loader(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    alpha: f32,
+    style: LoadingStyle,
+    blur_backdrop: bool,
+    title: &str,
+    subtitle: Option<&str>,
+    progress: Option<f32>,
+) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.01 || rect.width() < 40.0 || rect.height() < 40.0 {
+        return;
+    }
+
+    ui.ctx().request_repaint();
+    let painter = ui.painter_at(rect);
+
+    if blur_backdrop {
+        // Multi-layer frosted glass scrim simulating blurred backdrop depth
+        let scrim_a = (178.0 * alpha) as u8;
+        painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(8, 12, 19, scrim_a));
+
+        // Soft diffused horizontal frost bands to scatter underlying high-contrast lines
+        let band_a = (36.0 * alpha) as u8;
+        let band_color = Color32::from_rgba_unmultiplied(20, 28, 42, band_a);
+        let step = 12.0;
+        let mut y = rect.min.y;
+        while y < rect.max.y {
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(rect.min.x, y), Vec2::new(rect.width(), 6.0)),
+                0.0,
+                band_color,
+            );
+            y += step;
+        }
+
+        // Procedural frosted-glass micro-grain texture tiled seamlessly
+        let tex = frosted_noise_texture(ui.ctx());
+        let uv = Rect::from_min_max(
+            Pos2::ZERO,
+            Pos2::new(rect.width() / 64.0, rect.height() / 64.0),
+        );
+        let tint = Color32::from_rgba_unmultiplied(220, 232, 255, (140.0 * alpha) as u8);
+        painter.image(tex.id(), rect, uv, tint);
+
+        // Soft blue radial glow around the center card
+        for (r, ga) in [(135.0, 14.0), (92.0, 22.0), (54.0, 26.0)] {
+            painter.circle_filled(
+                rect.center(),
+                r,
+                Color32::from_rgba_unmultiplied(37, 99, 235, (ga * alpha) as u8),
+            );
+        }
+    } else {
+        painter.rect_filled(
+            rect,
+            0.0,
+            Color32::from_rgba_unmultiplied(8, 12, 19, (125.0 * alpha) as u8),
+        );
+    }
+
+    // Floating elevated glass card
+    let card_w = (rect.width() - 32.0).clamp(210.0, 290.0);
+    let card_h = if subtitle.is_some() { 114.0 } else { 96.0 };
+    let card_rect = Rect::from_center_size(rect.center(), Vec2::new(card_w, card_h));
+
+    // Soft outer shadow
+    painter.rect_filled(
+        card_rect.expand(4.0),
+        CornerRadius::same(14),
+        Color32::from_rgba_unmultiplied(0, 0, 0, (70.0 * alpha) as u8),
+    );
+    painter.rect_filled(
+        card_rect,
+        CornerRadius::same(12),
+        Color32::from_rgba_unmultiplied(18, 24, 36, (238.0 * alpha) as u8),
+    );
+    painter.rect_stroke(
+        card_rect,
+        CornerRadius::same(12),
+        Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(59, 130, 246, (120.0 * alpha) as u8),
+        ),
+        egui::StrokeKind::Inside,
+    );
+
+    let t = ui.input(|i| i.time) as f32;
+    let anim_center = Pos2::new(card_rect.center().x, card_rect.min.y + 36.0);
+
+    match style {
+        LoadingStyle::Circle => {
+            paint_circle_spinner(&painter, anim_center, 18.0, t, alpha, progress);
+        }
+        LoadingStyle::Bar => {
+            let bar_rect = Rect::from_center_size(
+                Pos2::new(card_rect.center().x, card_rect.min.y + 38.0),
+                Vec2::new(card_w - 48.0, 8.0),
+            );
+            paint_progress_bar_anim(&painter, bar_rect, t, alpha, progress);
+        }
+    }
+
+    let text_y = card_rect.min.y + 72.0;
+    painter.text(
+        Pos2::new(card_rect.center().x, text_y),
+        Align2::CENTER_CENTER,
+        title,
+        FontId::proportional(13.0),
+        Color32::from_rgba_unmultiplied(230, 237, 243, (255.0 * alpha) as u8),
+    );
+    if let Some(sub) = subtitle {
+        painter.text(
+            Pos2::new(card_rect.center().x, text_y + 20.0),
+            Align2::CENTER_CENTER,
+            sub,
+            FontId::monospace(11.0),
+            Color32::from_rgba_unmultiplied(148, 163, 184, (235.0 * alpha) as u8),
+        );
+    }
+}
+
+pub fn paint_loader_preview(ui: &mut egui::Ui, style: LoadingStyle, size: Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.ctx().request_repaint();
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(8), theme::BG_TERMINAL);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, theme::BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+    let t = ui.input(|i| i.time) as f32;
+    match style {
+        LoadingStyle::Circle => paint_circle_spinner(&painter, rect.center(), 15.0, t, 1.0, None),
+        LoadingStyle::Bar => {
+            let bar_rect = Rect::from_center_size(rect.center(), Vec2::new(size.x - 28.0, 7.0));
+            paint_progress_bar_anim(&painter, bar_rect, t, 1.0, None);
+        }
+    }
+}
+
+fn paint_circle_spinner(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    time: f32,
+    alpha: f32,
+    progress: Option<f32>,
+) {
+    // Background track ring
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new(
+            3.0,
+            Color32::from_rgba_unmultiplied(36, 48, 66, (210.0 * alpha) as u8),
+        ),
+    );
+
+    let segments = 28usize;
+    if let Some(frac) = progress {
+        let frac = frac.clamp(0.0, 1.0);
+        let start_angle = -TAU * 0.25;
+        let sweep = TAU * frac.max(0.04);
+        let active_segs = ((segments as f32 * frac).ceil() as usize).max(2);
+        for s in 0..active_segs {
+            let t0 = s as f32 / active_segs as f32;
+            let t1 = (s + 1) as f32 / active_segs as f32;
+            let a0 = start_angle + sweep * t0;
+            let a1 = start_angle + sweep * t1;
+            let p0 = Pos2::new(center.x + radius * a0.cos(), center.y + radius * a0.sin());
+            let p1 = Pos2::new(center.x + radius * a1.cos(), center.y + radius * a1.sin());
+            let col = Color32::from_rgba_unmultiplied(
+                (59.0 + 88.0 * t1) as u8,
+                (130.0 + 67.0 * t1) as u8,
+                250,
+                (255.0 * alpha) as u8,
+            );
+            painter.line_segment([p0, p1], Stroke::new(3.2, col));
+        }
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            format!("{}%", (frac * 100.0).round() as u32),
+            FontId::monospace(10.0),
+            Color32::from_rgba_unmultiplied(230, 237, 243, (255.0 * alpha) as u8),
+        );
+    } else {
+        let head = time * 4.2;
+        let arc_len = TAU * 0.68;
+        for s in 0..segments {
+            let frac = s as f32 / segments as f32;
+            let frac_next = (s + 1) as f32 / segments as f32;
+            let a0 = head - arc_len * (1.0 - frac);
+            let a1 = head - arc_len * (1.0 - frac_next);
+            let p0 = Pos2::new(center.x + radius * a0.cos(), center.y + radius * a0.sin());
+            let p1 = Pos2::new(center.x + radius * a1.cos(), center.y + radius * a1.sin());
+            let col = Color32::from_rgba_unmultiplied(
+                (37.0 + 110.0 * frac_next) as u8,
+                (99.0 + 100.0 * frac_next) as u8,
+                253,
+                (255.0 * frac_next * alpha) as u8,
+            );
+            painter.line_segment([p0, p1], Stroke::new(3.2, col));
+        }
+    }
+}
+
+fn paint_progress_bar_anim(
+    painter: &egui::Painter,
+    bar_rect: Rect,
+    time: f32,
+    alpha: f32,
+    progress: Option<f32>,
+) {
+    let rad = CornerRadius::same((bar_rect.height() * 0.5) as u8);
+    painter.rect_filled(
+        bar_rect,
+        rad,
+        Color32::from_rgba_unmultiplied(27, 36, 51, (230.0 * alpha) as u8),
+    );
+    painter.rect_stroke(
+        bar_rect,
+        rad,
+        Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(45, 59, 82, (200.0 * alpha) as u8),
+        ),
+        egui::StrokeKind::Inside,
+    );
+
+    if let Some(frac) = progress {
+        let frac = frac.clamp(0.0, 1.0);
+        let fill_w = (bar_rect.width() * frac).max(6.0);
+        let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height()));
+        painter.rect_filled(
+            fill_rect,
+            rad,
+            Color32::from_rgba_unmultiplied(59, 130, 246, (255.0 * alpha) as u8),
+        );
+        // Leading specular shine
+        let tip = Rect::from_min_size(
+            Pos2::new((fill_rect.max.x - 18.0).max(bar_rect.min.x), bar_rect.min.y),
+            Vec2::new(18.0_f32.min(fill_w), bar_rect.height()),
+        );
+        painter.rect_filled(
+            tip,
+            rad,
+            Color32::from_rgba_unmultiplied(147, 197, 253, (175.0 * alpha) as u8),
+        );
+    } else {
+        // Smooth eased sweeping capsule
+        let phase = (time * 1.45).sin() * 0.5 + 0.5;
+        let seg_w = (bar_rect.width() * 0.34).max(36.0);
+        let travel = (bar_rect.width() - seg_w).max(0.0);
+        let x = bar_rect.min.x + travel * phase;
+        let seg_rect = Rect::from_min_size(Pos2::new(x, bar_rect.min.y), Vec2::new(seg_w, bar_rect.height()));
+        painter.rect_filled(
+            seg_rect,
+            rad,
+            Color32::from_rgba_unmultiplied(59, 130, 246, (245.0 * alpha) as u8),
+        );
+        let core = seg_rect.shrink2(Vec2::new(seg_w * 0.25, 1.0));
+        painter.rect_filled(
+            core,
+            rad,
+            Color32::from_rgba_unmultiplied(147, 197, 253, (190.0 * alpha) as u8),
+        );
+    }
+}
+
+// ─── Crisp Vector Icon Helpers Matching the Mockup ────────────────────────────
+
+#[derive(Clone, Copy)]
+pub enum IconKind {
+    Grid,
+    Terminal,
+    Paste,
+    Copy,
+    Clear,
+    Settings,
+    Up,
+    Home,
+    Refresh,
+    Upload,
+    Download,
+    Edit,
+    NewFile,
+    NewFolder,
+    Archive,
+    Rename,
+    Trash,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BtnStyle {
+    Default,
+    Primary,
+    Danger,
+}
+
+pub fn icon_button(
+    ui: &mut egui::Ui,
+    icon: IconKind,
+    label: &str,
+    height: f32,
+    enabled: bool,
+    style: BtnStyle,
+) -> egui::Response {
+    let font = FontId::proportional(12.0);
+    let text_w = if label.is_empty() {
+        0.0
+    } else {
+        ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE).size().x)
+    };
+    let icon_space = 15.0;
+    let gap = if label.is_empty() { 0.0 } else { 5.0 };
+    let pad_x = 10.0;
+    let total_w = (pad_x * 2.0 + icon_space + gap + text_w).ceil();
+
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, height), sense);
+    let painter = ui.painter_at(rect);
+
+    let (fill, stroke_col, fg) = match style {
+        BtnStyle::Primary => {
+            if !enabled {
+                (Color32::from_rgb(28, 42, 68), Color32::from_rgb(38, 56, 88), theme::TEXT_MUTED)
+            } else if resp.is_pointer_button_down_on() {
+                (Color32::from_rgb(29, 78, 216), Color32::from_rgb(96, 165, 250), Color32::WHITE)
+            } else if resp.hovered() {
+                (Color32::from_rgb(59, 130, 246), Color32::from_rgb(147, 197, 253), Color32::WHITE)
+            } else {
+                (theme::ACCENT_BLUE, Color32::from_rgb(70, 138, 248), Color32::WHITE)
+            }
+        }
+        BtnStyle::Danger => {
+            if !enabled {
+                (Color32::from_rgb(36, 22, 26), Color32::from_rgb(54, 30, 36), Color32::from_rgb(130, 95, 100))
+            } else if resp.hovered() {
+                (Color32::from_rgb(104, 28, 36), theme::ACCENT_RED, Color32::from_rgb(255, 220, 220))
+            } else {
+                (theme::ACCENT_RED_BG, Color32::from_rgb(140, 44, 52), Color32::from_rgb(252, 165, 165))
+            }
+        }
+        BtnStyle::Default => {
+            if !enabled {
+                (Color32::from_rgb(20, 26, 36), Color32::from_rgb(30, 38, 50), Color32::from_rgb(90, 102, 118))
+            } else if resp.is_pointer_button_down_on() {
+                (Color32::from_rgb(34, 46, 64), theme::ACCENT_BLUE_HOVER, Color32::WHITE)
+            } else if resp.hovered() {
+                (Color32::from_rgb(30, 40, 56), theme::BORDER_STRONG, Color32::WHITE)
+            } else {
+                (theme::BG_SURFACE_ALT, theme::BORDER_SUBTLE, theme::TEXT_PRIMARY)
+            }
+        }
+    };
+
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, CornerRadius::same(7), fill);
+    }
+    if stroke_col != Color32::TRANSPARENT {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(7),
+            Stroke::new(1.0, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(rect.min.x + pad_x + icon_space * 0.5, rect.center().y),
+        Vec2::splat(13.0),
+    );
+    let icon_col = if style == BtnStyle::Default && enabled && !resp.hovered() {
+        theme::TEXT_MUTED
+    } else {
+        fg
+    };
+    paint_icon(&painter, icon_rect, icon, icon_col);
+
+    if !label.is_empty() {
+        painter.text(
+            Pos2::new(icon_rect.max.x + gap, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            font,
+            fg,
+        );
+    }
+    resp
+}
+
+pub fn paint_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Color32) {
+    let c = rect.center();
+    let s = Stroke::new(1.25, color);
+    match kind {
+        IconKind::Grid => {
+            for (dx, dy) in [(-3.0, -3.0), (3.0, -3.0), (-3.0, 3.0), (3.0, 3.0)] {
+                painter.rect_stroke(
+                    Rect::from_center_size(Pos2::new(c.x + dx, c.y + dy), Vec2::splat(4.0)),
+                    1.0,
+                    s,
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        IconKind::Terminal => {
+            painter.rect_stroke(
+                Rect::from_center_size(c, Vec2::new(12.0, 10.0)),
+                2.0,
+                s,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([Pos2::new(c.x - 3.5, c.y - 2.0), Pos2::new(c.x - 1.2, c.y)], s);
+            painter.line_segment([Pos2::new(c.x - 1.2, c.y), Pos2::new(c.x - 3.5, c.y + 2.0)], s);
+            painter.line_segment([Pos2::new(c.x + 0.5, c.y + 2.0), Pos2::new(c.x + 3.5, c.y + 2.0)], s);
+        }
+        IconKind::Paste => {
+            painter.rect_stroke(
+                Rect::from_center_size(Pos2::new(c.x, c.y + 1.0), Vec2::new(9.0, 10.0)),
+                1.5,
+                s,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(Pos2::new(c.x, c.y - 4.0), Vec2::new(4.5, 2.2)),
+                1.0,
+                color,
+            );
+        }
+        IconKind::Copy => {
+            painter.rect_stroke(
+                Rect::from_center_size(Pos2::new(c.x + 1.5, c.y - 1.5), Vec2::new(7.5, 8.5)),
+                1.5,
+                s,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                Rect::from_center_size(Pos2::new(c.x - 1.5, c.y + 1.5), Vec2::new(7.5, 8.5)),
+                1.5,
+                s,
+                egui::StrokeKind::Inside,
+            );
+        }
+        IconKind::Clear => {
+            // Sparkle / sweep diamond
+            painter.line_segment([Pos2::new(c.x, c.y - 5.0), Pos2::new(c.x, c.y + 5.0)], s);
+            painter.line_segment([Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 5.0, c.y)], s);
+            painter.line_segment([Pos2::new(c.x - 3.0, c.y - 3.0), Pos2::new(c.x + 3.0, c.y + 3.0)], Stroke::new(1.0, color));
+            painter.line_segment([Pos2::new(c.x + 3.0, c.y - 3.0), Pos2::new(c.x - 3.0, c.y + 3.0)], Stroke::new(1.0, color));
+        }
+        IconKind::Settings => {
+            painter.circle_stroke(c, 3.0, s);
+            for k in 0..6 {
+                let a = k as f32 * TAU / 6.0;
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x + 3.6 * a.cos(), c.y + 3.6 * a.sin()),
+                        Pos2::new(c.x + 5.4 * a.cos(), c.y + 5.4 * a.sin()),
+                    ],
+                    s,
+                );
+            }
+        }
+        IconKind::Up => {
+            painter.line_segment([Pos2::new(c.x, c.y + 4.5), Pos2::new(c.x, c.y - 4.0)], s);
+            painter.line_segment([Pos2::new(c.x - 3.5, c.y - 0.8), Pos2::new(c.x, c.y - 4.3)], s);
+            painter.line_segment([Pos2::new(c.x + 3.5, c.y - 0.8), Pos2::new(c.x, c.y - 4.3)], s);
+        }
+        IconKind::Home => {
+            painter.line_segment([Pos2::new(c.x - 5.0, c.y - 0.5), Pos2::new(c.x, c.y - 5.0)], s);
+            painter.line_segment([Pos2::new(c.x, c.y - 5.0), Pos2::new(c.x + 5.0, c.y - 0.5)], s);
+            painter.rect_stroke(
+                Rect::from_min_max(Pos2::new(c.x - 3.5, c.y - 0.5), Pos2::new(c.x + 3.5, c.y + 4.8)),
+                1.0,
+                s,
+                egui::StrokeKind::Inside,
+            );
+        }
+        IconKind::Refresh => {
+            let r = 4.2;
+            for k in 0..8 {
+                let a0 = -0.5 + (k as f32) * (TAU * 0.72 / 8.0);
+                let a1 = -0.5 + ((k + 1) as f32) * (TAU * 0.72 / 8.0);
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x + r * a0.cos(), c.y + r * a0.sin()),
+                        Pos2::new(c.x + r * a1.cos(), c.y + r * a1.sin()),
+                    ],
+                    s,
+                );
+            }
+            painter.line_segment([Pos2::new(c.x + 3.8, c.y - 4.0), Pos2::new(c.x + 4.2, c.y - 1.2)], s);
+            painter.line_segment([Pos2::new(c.x + 1.4, c.y - 1.8), Pos2::new(c.x + 4.2, c.y - 1.2)], s);
+        }
+        IconKind::Upload => {
+            painter.line_segment([Pos2::new(c.x, c.y + 2.5), Pos2::new(c.x, c.y - 4.2)], s);
+            painter.line_segment([Pos2::new(c.x - 3.0, c.y - 1.4), Pos2::new(c.x, c.y - 4.4)], s);
+            painter.line_segment([Pos2::new(c.x + 3.0, c.y - 1.4), Pos2::new(c.x, c.y - 4.4)], s);
+            painter.line_segment([Pos2::new(c.x - 4.5, c.y + 4.5), Pos2::new(c.x + 4.5, c.y + 4.5)], s);
+        }
+        IconKind::Download => {
+            painter.line_segment([Pos2::new(c.x, c.y - 4.5), Pos2::new(c.x, c.y + 2.2)], s);
+            painter.line_segment([Pos2::new(c.x - 3.0, c.y - 0.6), Pos2::new(c.x, c.y + 2.4)], s);
+            painter.line_segment([Pos2::new(c.x + 3.0, c.y - 0.6), Pos2::new(c.x, c.y + 2.4)], s);
+            painter.line_segment([Pos2::new(c.x - 4.5, c.y + 4.5), Pos2::new(c.x + 4.5, c.y + 4.5)], s);
+        }
+        IconKind::Edit | IconKind::Rename => {
+            painter.line_segment([Pos2::new(c.x - 4.2, c.y + 4.2), Pos2::new(c.x + 3.8, c.y - 3.8)], s);
+            painter.line_segment([Pos2::new(c.x + 1.5, c.y - 4.2), Pos2::new(c.x + 4.4, c.y - 1.4)], s);
+            painter.line_segment([Pos2::new(c.x - 4.5, c.y + 4.5), Pos2::new(c.x - 1.8, c.y + 4.5)], s);
+        }
+        IconKind::NewFile | IconKind::NewFolder => {
+            painter.line_segment([Pos2::new(c.x - 4.2, c.y), Pos2::new(c.x + 4.2, c.y)], s);
+            painter.line_segment([Pos2::new(c.x, c.y - 4.2), Pos2::new(c.x, c.y + 4.2)], s);
+        }
+        IconKind::Archive => {
+            painter.rect_stroke(
+                Rect::from_center_size(c, Vec2::new(10.0, 10.0)),
+                1.5,
+                s,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([Pos2::new(c.x - 4.5, c.y - 1.8), Pos2::new(c.x + 4.5, c.y - 1.8)], s);
+            painter.line_segment([Pos2::new(c.x - 1.5, c.y + 1.5), Pos2::new(c.x + 1.5, c.y + 1.5)], s);
+        }
+        IconKind::Trash => {
+            painter.line_segment([Pos2::new(c.x - 4.5, c.y - 3.0), Pos2::new(c.x + 4.5, c.y - 3.0)], s);
+            painter.line_segment([Pos2::new(c.x - 2.0, c.y - 4.8), Pos2::new(c.x + 2.0, c.y - 4.8)], s);
+            painter.rect_stroke(
+                Rect::from_min_max(Pos2::new(c.x - 3.4, c.y - 3.0), Pos2::new(c.x + 3.4, c.y + 4.8)),
+                1.0,
+                s,
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+}
