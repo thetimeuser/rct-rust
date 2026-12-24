@@ -9,7 +9,7 @@ use tokio::sync::mpsc::UnboundedSender;
 const DEFAULT_FG: Color32 = Color32::from_rgb(220, 227, 236);
 const DEFAULT_BG: Color32 = theme::BG_TERMINAL;
 const INNER_PAD: f32 = 10.0;
-const FOOTER_H: f32 = 28.0;
+const FOOTER_H: f32 = 31.0;
 
 const ANSI_16: [Color32; 16] = [
     Color32::from_rgb(24, 28, 36),    // 0 black

@@ -820,7 +820,7 @@ pub fn show_editor_pane(
     }
 
     // ─── Code Editor Body + Blurred Non-Blocking Loading Overlay ──────────────
-    let status_h = 26.0;
+    let status_h = 31.0;
     let body_h = (ui.available_height() - status_h).max(120.0);
     let font_size = state.font_size;
     let font_id = FontId::monospace(font_size);
@@ -948,7 +948,6 @@ pub fn show_editor_pane(
             ui,
             body_resp.rect,
             loader_alpha,
-            settings.loading_style,
             settings.blur_backdrop,
             &format!("Открытие {}...", tab.name),
             sub.as_deref(),
@@ -966,7 +965,7 @@ pub fn show_editor_pane(
             sw: 10,
             se: 10,
         })
-        .inner_margin(egui::Margin::symmetric(10, 4))
+        .inner_margin(egui::Margin::symmetric(12, 5))
         .show(ui, |ui| {
             let inner_w = (pane_w - 22.0).max(180.0);
             ui.set_width(inner_w);

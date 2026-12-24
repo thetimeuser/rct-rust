@@ -1,4 +1,3 @@
-use crate::settings::LoadingStyle;
 use crate::theme;
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Stroke,
@@ -38,13 +37,12 @@ fn frosted_noise_texture(ctx: &egui::Context) -> TextureHandle {
     tex
 }
 
-/// Paint a frosted/blurred loading overlay over `rect` with either Circle or Bar animation.
+/// Paint a frosted/blurred loading overlay over `rect` with the circular spinner animation.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_blurred_loader(
     ui: &mut egui::Ui,
     rect: Rect,
     alpha: f32,
-    style: LoadingStyle,
     blur_backdrop: bool,
     title: &str,
     subtitle: Option<&str>,
@@ -130,19 +128,7 @@ pub fn paint_blurred_loader(
 
     let t = ui.input(|i| i.time) as f32;
     let anim_center = Pos2::new(card_rect.center().x, card_rect.min.y + 36.0);
-
-    match style {
-        LoadingStyle::Circle => {
-            paint_circle_spinner(&painter, anim_center, 18.0, t, alpha, progress);
-        }
-        LoadingStyle::Bar => {
-            let bar_rect = Rect::from_center_size(
-                Pos2::new(card_rect.center().x, card_rect.min.y + 38.0),
-                Vec2::new(card_w - 48.0, 8.0),
-            );
-            paint_progress_bar_anim(&painter, bar_rect, t, alpha, progress);
-        }
-    }
+    paint_circle_spinner(&painter, anim_center, 18.0, t, alpha, progress);
 
     let text_y = card_rect.min.y + 72.0;
     painter.text(
@@ -160,27 +146,6 @@ pub fn paint_blurred_loader(
             FontId::monospace(11.0),
             Color32::from_rgba_unmultiplied(148, 163, 184, (235.0 * alpha) as u8),
         );
-    }
-}
-
-pub fn paint_loader_preview(ui: &mut egui::Ui, style: LoadingStyle, size: Vec2) {
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    ui.ctx().request_repaint();
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same(8), theme::BG_TERMINAL);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0, theme::BORDER_SUBTLE),
-        egui::StrokeKind::Inside,
-    );
-    let t = ui.input(|i| i.time) as f32;
-    match style {
-        LoadingStyle::Circle => paint_circle_spinner(&painter, rect.center(), 15.0, t, 1.0, None),
-        LoadingStyle::Bar => {
-            let bar_rect = Rect::from_center_size(rect.center(), Vec2::new(size.x - 28.0, 7.0));
-            paint_progress_bar_anim(&painter, bar_rect, t, 1.0, None);
-        }
     }
 }
 
@@ -248,69 +213,6 @@ fn paint_circle_spinner(
             );
             painter.line_segment([p0, p1], Stroke::new(3.2, col));
         }
-    }
-}
-
-fn paint_progress_bar_anim(
-    painter: &egui::Painter,
-    bar_rect: Rect,
-    time: f32,
-    alpha: f32,
-    progress: Option<f32>,
-) {
-    let rad = CornerRadius::same((bar_rect.height() * 0.5) as u8);
-    painter.rect_filled(
-        bar_rect,
-        rad,
-        Color32::from_rgba_unmultiplied(27, 36, 51, (230.0 * alpha) as u8),
-    );
-    painter.rect_stroke(
-        bar_rect,
-        rad,
-        Stroke::new(
-            1.0,
-            Color32::from_rgba_unmultiplied(45, 59, 82, (200.0 * alpha) as u8),
-        ),
-        egui::StrokeKind::Inside,
-    );
-
-    if let Some(frac) = progress {
-        let frac = frac.clamp(0.0, 1.0);
-        let fill_w = (bar_rect.width() * frac).max(6.0);
-        let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height()));
-        painter.rect_filled(
-            fill_rect,
-            rad,
-            Color32::from_rgba_unmultiplied(59, 130, 246, (255.0 * alpha) as u8),
-        );
-        // Leading specular shine
-        let tip = Rect::from_min_size(
-            Pos2::new((fill_rect.max.x - 18.0).max(bar_rect.min.x), bar_rect.min.y),
-            Vec2::new(18.0_f32.min(fill_w), bar_rect.height()),
-        );
-        painter.rect_filled(
-            tip,
-            rad,
-            Color32::from_rgba_unmultiplied(147, 197, 253, (175.0 * alpha) as u8),
-        );
-    } else {
-        // Smooth eased sweeping capsule
-        let phase = (time * 1.45).sin() * 0.5 + 0.5;
-        let seg_w = (bar_rect.width() * 0.34).max(36.0);
-        let travel = (bar_rect.width() - seg_w).max(0.0);
-        let x = bar_rect.min.x + travel * phase;
-        let seg_rect = Rect::from_min_size(Pos2::new(x, bar_rect.min.y), Vec2::new(seg_w, bar_rect.height()));
-        painter.rect_filled(
-            seg_rect,
-            rad,
-            Color32::from_rgba_unmultiplied(59, 130, 246, (245.0 * alpha) as u8),
-        );
-        let core = seg_rect.shrink2(Vec2::new(seg_w * 0.25, 1.0));
-        painter.rect_filled(
-            core,
-            rad,
-            Color32::from_rgba_unmultiplied(147, 197, 253, (190.0 * alpha) as u8),
-        );
     }
 }
 

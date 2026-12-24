@@ -2,6 +2,7 @@
 
 mod app;
 mod archive;
+mod brand_icon;
 mod crypto;
 mod editor_ui;
 mod loader_ui;
@@ -16,12 +17,17 @@ mod win_drag;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("RCT — SSH & SFTP Client")
+        .with_decorations(false)
+        .with_inner_size([1380.0, 840.0])
+        .with_min_inner_size([980.0, 620.0]);
+    if let Some(icon) = brand_icon::window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("RCT — SSH & SFTP Client")
-            .with_decorations(false)
-            .with_inner_size([1380.0, 840.0])
-            .with_min_inner_size([980.0, 620.0]),
+        viewport,
         ..Default::default()
     };
 

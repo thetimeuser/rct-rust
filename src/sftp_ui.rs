@@ -1031,7 +1031,7 @@ pub fn show_sftp_pane(
     }
 
     // ─── Section 3: Deterministic Painted File Table ──────────────────────────
-    let status_bar_h = 28.0;
+    let status_bar_h = 31.0;
     let table_frame_h = (ui.available_height() - status_bar_h).max(120.0);
 
     let mut navigate_to: Option<String> = None;
@@ -1632,7 +1632,6 @@ pub fn show_sftp_pane(
             ui,
             table_resp.rect,
             folder_alpha,
-            settings.loading_style,
             settings.blur_backdrop,
             "Загрузка каталога...",
             sub,

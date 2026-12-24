@@ -1,7 +1,8 @@
+use crate::brand_icon;
 use crate::editor_ui::{self, EditorPaneState, RightPanelTab};
 use crate::loader_ui::{self, IconKind};
 use crate::profiles::{parse_host_and_port, ProfileStore, ServerProfile};
-use crate::settings::{AppSettings, LoadingStyle};
+use crate::settings::AppSettings;
 use crate::sftp_ui::{self, format_size, SftpPaneState, SftpUiAction, TransferStatus};
 use crate::ssh::{ConnectionParams, PtyCommand, SessionEvent, SessionHandle, SftpCommand};
 use crate::terminal_ui::{self, TerminalWidgetState};
@@ -400,46 +401,6 @@ impl RctApp {
         }
     }
 
-    fn paint_brand_mark(painter: &egui::Painter, rect: Rect) {
-        let c = rect.center();
-        // Soft blue glow behind the stylized R mark
-        painter.circle_filled(
-            c,
-            11.0,
-            Color32::from_rgba_unmultiplied(59, 130, 246, 36),
-        );
-        painter.circle_filled(
-            c,
-            7.0,
-            Color32::from_rgba_unmultiplied(96, 165, 250, 48),
-        );
-        // Geometric R strokes in vivid cyan-blue
-        let stroke_main = Stroke::new(2.2, Color32::from_rgb(96, 165, 250));
-        let stroke_hi = Stroke::new(1.7, Color32::from_rgb(147, 197, 253));
-        let x0 = c.x - 5.0;
-        let y0 = c.y - 6.0;
-        let y_mid = c.y + 0.5;
-        let y1 = c.y + 6.5;
-        // Stem
-        painter.line_segment([Pos2::new(x0, y0), Pos2::new(x0, y1)], stroke_main);
-        // Top bowl
-        painter.line_segment([Pos2::new(x0, y0), Pos2::new(x0 + 6.5, y0)], stroke_hi);
-        painter.line_segment(
-            [Pos2::new(x0 + 6.5, y0), Pos2::new(x0 + 8.5, y0 + 2.5)],
-            stroke_hi,
-        );
-        painter.line_segment(
-            [Pos2::new(x0 + 8.5, y0 + 2.5), Pos2::new(x0 + 6.5, y_mid)],
-            stroke_main,
-        );
-        painter.line_segment([Pos2::new(x0 + 6.5, y_mid), Pos2::new(x0, y_mid)], stroke_main);
-        // Diagonal leg
-        painter.line_segment(
-            [Pos2::new(x0 + 3.0, y_mid), Pos2::new(x0 + 9.0, y1)],
-            stroke_main,
-        );
-    }
-
     /// Two-tier frameless header matching the attached design mockup:
     /// Tier 1 (34px): R brand + RCT + `>_ SSH · SFTP` pill + drag zone + minimalist window controls
     /// Tier 2 (54px): `[⊞] Профили`, two-line session tabs with bottom accent, `[+]`, search + `+ Новый профиль`
@@ -470,12 +431,19 @@ impl RctApp {
                     Stroke::new(1.0, theme::BORDER_SUBTLE),
                 );
 
-                // Brand mark + RCT + `>_ SSH · SFTP` pill
+                // Brand mark (logo.png) + RCT + `>_ SSH · SFTP` pill
                 let logo_rect = Rect::from_center_size(
-                    Pos2::new(bar_rect.min.x + 11.0, center_y),
-                    Vec2::splat(22.0),
+                    Pos2::new(bar_rect.min.x + 12.0, center_y),
+                    Vec2::splat(24.0),
                 );
-                Self::paint_brand_mark(ui.painter(), logo_rect);
+                if let Some(tex) = brand_icon::logo_texture(ui.ctx()) {
+                    ui.painter().image(
+                        tex.id(),
+                        logo_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
 
                 let rct_pos = Pos2::new(logo_rect.max.x + 6.0, center_y);
                 let rct_galley = ui.painter().layout_no_wrap(
@@ -1048,87 +1016,247 @@ impl RctApp {
         };
 
         egui::Panel::bottom("global_status_bar")
-            .exact_size(26.0)
+            .exact_size(32.0)
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_STATUSBAR)
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(12, 4)),
+                    .inner_margin(egui::Margin::symmetric(14, 5)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(18.0);
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                let bar_rect = ui.max_rect();
+                let center_y = bar_rect.center().y;
 
-                    ui.label(egui::RichText::new(conn_label).size(11.0).color(conn_color));
-                    ui.label(egui::RichText::new("•").size(11.0).color(theme::BORDER_STRONG));
-                    ui.label(
-                        egui::RichText::new("AES-256-GCM + DPAPI")
-                            .size(11.0)
-                            .color(theme::TEXT_MUTED),
+                // Crisp 1px top hairline separating the status bar from the floating cards above
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(bar_rect.min.x - 14.0, bar_rect.min.y - 4.5),
+                        Pos2::new(bar_rect.max.x + 14.0, bar_rect.min.y - 4.5),
+                    ],
+                    Stroke::new(1.0, theme::BORDER_SUBTLE),
+                );
+
+                // Right-side deterministic custom-painted SSH console font size control
+                let pill_h = 22.0;
+                let step_w = 22.0;
+                let val_w = 50.0;
+                let pill_w = step_w + val_w + step_w;
+                let pill_rect = Rect::from_min_size(
+                    Pos2::new(bar_rect.max.x - pill_w, center_y - pill_h * 0.5),
+                    Vec2::new(pill_w, pill_h),
+                );
+                let minus_rect = Rect::from_min_size(
+                    Pos2::new(pill_rect.min.x, pill_rect.min.y + 1.0),
+                    Vec2::new(step_w, pill_h - 2.0),
+                );
+                let val_rect = Rect::from_min_size(
+                    Pos2::new(minus_rect.max.x, pill_rect.min.y + 1.0),
+                    Vec2::new(val_w, pill_h - 2.0),
+                );
+                let plus_rect = Rect::from_min_size(
+                    Pos2::new(val_rect.max.x, pill_rect.min.y + 1.0),
+                    Vec2::new(step_w, pill_h - 2.0),
+                );
+
+                let font_label = "Шрифт";
+                let label_galley = ui.painter().layout_no_wrap(
+                    font_label.to_owned(),
+                    FontId::proportional(11.0),
+                    theme::TEXT_MUTED,
+                );
+                let label_x = pill_rect.min.x - 8.0 - label_galley.size().x;
+
+                let minus_resp = ui
+                    .interact(
+                        minus_rect,
+                        egui::Id::unique("statusbar_font_minus"),
+                        Sense::click(),
+                    )
+                    .on_hover_text("Уменьшить шрифт консоли (−0.5 px)");
+                let val_resp = ui
+                    .interact(
+                        val_rect,
+                        egui::Id::unique("statusbar_font_reset"),
+                        Sense::click(),
+                    )
+                    .on_hover_text("Размер шрифта консоли (клик — сбросить 14.0 px)");
+                let plus_resp = ui
+                    .interact(
+                        plus_rect,
+                        egui::Id::unique("statusbar_font_plus"),
+                        Sense::click(),
+                    )
+                    .on_hover_text("Увеличить шрифт консоли (+0.5 px)");
+
+                let pp = ui.painter_at(pill_rect);
+                pp.rect_filled(pill_rect, CornerRadius::same(6), theme::BG_SURFACE);
+                pp.rect_stroke(
+                    pill_rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    egui::StrokeKind::Inside,
+                );
+
+                // Hover fills
+                if minus_resp.hovered() {
+                    pp.rect_filled(
+                        minus_rect.shrink(1.0),
+                        CornerRadius {
+                            nw: 5,
+                            ne: 0,
+                            sw: 5,
+                            se: 0,
+                        },
+                        theme::BG_SURFACE_ALT,
                     );
+                }
+                if val_resp.hovered() {
+                    pp.rect_filled(val_rect.shrink(1.0), CornerRadius::ZERO, theme::BG_SURFACE_ALT);
+                }
+                if plus_resp.hovered() {
+                    pp.rect_filled(
+                        plus_rect.shrink(1.0),
+                        CornerRadius {
+                            nw: 0,
+                            ne: 5,
+                            sw: 0,
+                            se: 5,
+                        },
+                        theme::BG_SURFACE_ALT,
+                    );
+                }
 
-                    if let Some(spd) = speed_text {
-                        ui.label(egui::RichText::new("•").size(11.0).color(theme::BORDER_STRONG));
-                        let spd_col = if spd == "0 B/s" {
-                            theme::TEXT_MUTED
-                        } else {
-                            theme::ACCENT_BLUE_HOVER
-                        };
-                        ui.label(
-                            egui::RichText::new(format!("Скорость: {spd}"))
-                                .size(11.0)
-                                .color(spd_col),
-                        );
-                    }
+                // Subtle internal vertical dividers
+                pp.line_segment(
+                    [
+                        Pos2::new(minus_rect.max.x, pill_rect.min.y + 4.0),
+                        Pos2::new(minus_rect.max.x, pill_rect.max.y - 4.0),
+                    ],
+                    Stroke::new(1.0, theme::BORDER_SUBTLE),
+                );
+                pp.line_segment(
+                    [
+                        Pos2::new(val_rect.max.x, pill_rect.min.y + 4.0),
+                        Pos2::new(val_rect.max.x, pill_rect.max.y - 4.0),
+                    ],
+                    Stroke::new(1.0, theme::BORDER_SUBTLE),
+                );
 
-                    if !vault_path.is_empty() {
-                        ui.label(egui::RichText::new("•").size(11.0).color(theme::BORDER_STRONG));
-                        ui.label(
-                            egui::RichText::new(&vault_path)
-                                .monospace()
-                                .size(10.5)
-                                .color(theme::TEXT_MUTED),
-                        );
-                    }
+                pp.text(
+                    minus_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "−",
+                    FontId::proportional(13.0),
+                    if minus_resp.hovered() {
+                        Color32::WHITE
+                    } else {
+                        theme::TEXT_PRIMARY
+                    },
+                );
+                pp.text(
+                    val_rect.center(),
+                    Align2::CENTER_CENTER,
+                    format!("{:.1} px", self.settings.terminal_font_size),
+                    FontId::monospace(10.5),
+                    if val_resp.hovered() {
+                        Color32::WHITE
+                    } else {
+                        theme::TEXT_PRIMARY
+                    },
+                );
+                pp.text(
+                    plus_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "+",
+                    FontId::proportional(13.0),
+                    if plus_resp.hovered() {
+                        Color32::WHITE
+                    } else {
+                        theme::TEXT_PRIMARY
+                    },
+                );
 
-                    ui.label(egui::RichText::new("•").size(11.0).color(theme::BORDER_STRONG));
-                    ui.label(
-                        egui::RichText::new(now_str)
+                ui.painter().text(
+                    Pos2::new(label_x, center_y),
+                    Align2::LEFT_CENTER,
+                    font_label,
+                    FontId::proportional(11.0),
+                    theme::TEXT_MUTED,
+                );
+
+                let mut font_changed = false;
+                if minus_resp.clicked() {
+                    self.settings.terminal_font_size =
+                        (self.settings.terminal_font_size - 0.5).max(11.0);
+                    font_changed = true;
+                }
+                if val_resp.clicked() && (self.settings.terminal_font_size - 14.0).abs() > 0.01 {
+                    self.settings.terminal_font_size = 14.0;
+                    font_changed = true;
+                }
+                if plus_resp.clicked() {
+                    self.settings.terminal_font_size =
+                        (self.settings.terminal_font_size + 0.5).min(20.0);
+                    font_changed = true;
+                }
+                if font_changed {
+                    self.save_settings();
+                }
+
+                // Left status info, safely clipped before the font control
+                let left_limit_x = (label_x - 14.0).max(bar_rect.min.x);
+                let left_rect = Rect::from_min_max(
+                    bar_rect.min,
+                    Pos2::new(left_limit_x, bar_rect.max.y),
+                );
+                let mut left_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("statusbar_left_info")
+                        .max_rect(left_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                left_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
+                left_ui.spacing_mut().item_spacing.x = 8.0;
+
+                left_ui.label(egui::RichText::new(conn_label).size(11.0).color(conn_color));
+                left_ui.label(egui::RichText::new("•").size(11.0).color(theme::BORDER_STRONG));
+                left_ui.label(
+                    egui::RichText::new("AES-256-GCM + DPAPI")
+                        .size(11.0)
+                        .color(theme::TEXT_MUTED),
+                );
+
+                if let Some(spd) = speed_text {
+                    left_ui.label(egui::RichText::new("•").size(11.0).color(theme::BORDER_STRONG));
+                    let spd_col = if spd == "0 B/s" {
+                        theme::TEXT_MUTED
+                    } else {
+                        theme::ACCENT_BLUE_HOVER
+                    };
+                    left_ui.label(
+                        egui::RichText::new(format!("Скорость: {spd}"))
+                            .size(11.0)
+                            .color(spd_col),
+                    );
+                }
+
+                if !vault_path.is_empty() {
+                    left_ui.label(egui::RichText::new("•").size(11.0).color(theme::BORDER_STRONG));
+                    left_ui.label(
+                        egui::RichText::new(&vault_path)
                             .monospace()
                             .size(10.5)
                             .color(theme::TEXT_MUTED),
                     );
+                }
 
-                    // Right-side quick settings trigger showing active loader style
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let style_label = match self.settings.loading_style {
-                            LoadingStyle::Circle => "Загрузка: Круг",
-                            LoadingStyle::Bar => "Загрузка: Полоска",
-                        };
-                        let blur_tag = if self.settings.blur_backdrop {
-                            " + Блюр"
-                        } else {
-                            ""
-                        };
-                        let resp = ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(format!("{style_label}{blur_tag}"))
-                                        .size(10.5)
-                                        .color(theme::TEXT_MUTED),
-                                )
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(4)),
-                            )
-                            .on_hover_text("Открыть настройки анимации загрузки и блюра");
-                        if resp.clicked() {
-                            self.show_settings_modal = true;
-                        }
-                    });
-                });
+                left_ui.label(egui::RichText::new("•").size(11.0).color(theme::BORDER_STRONG));
+                left_ui.label(
+                    egui::RichText::new(now_str)
+                        .monospace()
+                        .size(10.5)
+                        .color(theme::TEXT_MUTED),
+                );
             });
     }
 
@@ -1423,7 +1551,12 @@ impl RctApp {
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_ROOT)
-                    .inner_margin(egui::Margin::same(10)),
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 10,
+                        bottom: 12,
+                    }),
             )
             .show(ui, |ui| {
                 let avail = ui.available_rect_before_wrap();
@@ -1706,7 +1839,7 @@ impl RctApp {
                     .inner_margin(egui::Margin::same(22)),
             )
             .show(ui.ctx(), |ui| {
-                ui.set_width(456.0);
+                ui.set_width(380.0);
 
                 ui.heading(
                     egui::RichText::new("Настройки интерфейса")
@@ -1714,91 +1847,7 @@ impl RctApp {
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 );
-                ui.label(
-                    egui::RichText::new(
-                        "Выберите стиль анимации загрузки при переключении папок SFTP и открытии файлов в редакторе.",
-                    )
-                    .size(12.0)
-                    .color(theme::TEXT_MUTED),
-                );
-                ui.add_space(14.0);
-
-                // Two interactive preview cards: 1) Круг загрузки  |  2) Полоска загрузки
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-
-                    for (style, title, desc) in [
-                        (
-                            LoadingStyle::Circle,
-                            "1) Круг загрузки",
-                            "Плавное вращающееся кольцо и %",
-                        ),
-                        (
-                            LoadingStyle::Bar,
-                            "2) Полоска загрузки",
-                            "Прогресс-бар с подсветкой",
-                        ),
-                    ] {
-                        let selected = self.settings.loading_style == style;
-                        let card_fill = if selected {
-                            Color32::from_rgb(24, 36, 56)
-                        } else {
-                            theme::BG_SURFACE_ALT
-                        };
-                        let card_stroke = if selected {
-                            Stroke::new(1.5, theme::ACCENT_BLUE_HOVER)
-                        } else {
-                            Stroke::new(1.0, theme::BORDER_SUBTLE)
-                        };
-
-                        let resp = egui::Frame::new()
-                            .fill(card_fill)
-                            .stroke(card_stroke)
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::same(12))
-                            .show(ui, |ui| {
-                                ui.set_width(196.0);
-                                loader_ui::paint_loader_preview(ui, style, Vec2::new(196.0, 68.0));
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    if ui.radio(selected, "").clicked() && !selected {
-                                        self.settings.loading_style = style;
-                                        changed = true;
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(title)
-                                            .strong()
-                                            .size(13.0)
-                                            .color(if selected {
-                                                Color32::WHITE
-                                            } else {
-                                                theme::TEXT_PRIMARY
-                                            }),
-                                    );
-                                });
-                                ui.label(
-                                    egui::RichText::new(desc)
-                                        .size(11.0)
-                                        .color(theme::TEXT_MUTED),
-                                );
-                            })
-                            .response;
-
-                        let click_resp = ui.interact(
-                            resp.rect,
-                            egui::Id::unique(("settings_loader_card", style as u8)),
-                            Sense::click(),
-                        );
-                        if click_resp.clicked() && !selected {
-                            self.settings.loading_style = style;
-                            changed = true;
-                        }
-                    }
-                });
-
-                ui.add_space(14.0);
-                ui.separator();
-                ui.add_space(10.0);
+                ui.add_space(12.0);
 
                 if ui
                     .checkbox(
