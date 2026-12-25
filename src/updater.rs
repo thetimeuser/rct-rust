@@ -271,6 +271,7 @@ struct GhRelease {
     assets: Vec<GhAsset>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_https_url(url: &str) -> Result<(String, u16, String, bool)> {
     let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)

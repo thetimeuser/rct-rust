@@ -26,6 +26,7 @@ const WAVE_SLOTS: usize = 6;
 #[cfg(windows)]
 const VIDEO_PRESENT_LEAD_US: i64 = 12_000;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub enum MediaCommand {
     TogglePlay,
@@ -43,6 +44,7 @@ pub struct SharedPlaybackState {
     pub position_ms: Arc<AtomicU32>,
     pub duration_ms: Arc<AtomicU32>,
     pub eq_bars: Arc<Mutex<[f32; EQ_BARS]>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub error: Arc<Mutex<Option<String>>>,
 }
 

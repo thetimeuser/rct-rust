@@ -19,6 +19,7 @@ pub fn classify_media_kind(name: &str) -> Option<MediaKind> {
 }
 
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct AudioMetadata {
     pub format_label: String,
     pub codec: String,
@@ -38,6 +39,7 @@ pub struct AudioMetadata {
 }
 
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct VideoMetadata {
     pub format_label: String,
     pub video_codec: String,
@@ -423,6 +425,7 @@ pub fn parse_wav_metadata(bytes: &[u8], meta: &mut AudioMetadata) {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn parse_flac_metadata(bytes: &[u8], meta: &mut AudioMetadata) {
     if bytes.len() < 42 || &bytes[0..4] != b"fLaC" {
         return;
@@ -508,6 +511,7 @@ pub fn parse_flac_metadata(bytes: &[u8], meta: &mut AudioMetadata) {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn enrich_audio_metadata_from_file(path: &std::path::Path, meta: &mut AudioMetadata) {
     let ext = path
         .extension()
@@ -531,6 +535,7 @@ pub fn enrich_audio_metadata_from_file(path: &std::path::Path, meta: &mut AudioM
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn parse_png_text_tags(bytes: &[u8], tags: &mut Vec<(String, String)>) {
     if bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
         return;

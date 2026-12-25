@@ -1,6 +1,7 @@
 use anyhow::Result;
 use std::path::PathBuf;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct OutboundDragItem {
     pub remote_path: String,
@@ -8,11 +9,13 @@ pub struct OutboundDragItem {
     pub is_dir: bool,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct OutboundDragRequest {
     pub items: Vec<OutboundDragItem>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug)]
 pub enum OutboundDragOutcome {
     /// Each dropped entry: (remote_path, is_dir, resolved_local_dest_path)

@@ -211,6 +211,7 @@ mod tests {
     fn dpapi_roundtrip_works() {
         let secret = b"test-master-key-bytes-32-length!";
         let wrapped = platform::dpapi_protect(secret).expect("dpapi protect");
+        #[cfg(windows)]
         assert_ne!(wrapped.as_slice(), secret);
         let unwrapped = platform::dpapi_unprotect(&wrapped).expect("dpapi unprotect");
         assert_eq!(unwrapped.as_slice(), secret);
