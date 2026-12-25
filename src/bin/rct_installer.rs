@@ -12,8 +12,10 @@ include!(concat!(env!("OUT_DIR"), "/installer_meta.rs"));
 
 const PAYLOAD_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/installer_payload.gz"));
 const ICON_ICO: &[u8] = include_bytes!("../../assets/logo.ico");
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_VERSION: &str = "0.1.2fix";
+#[cfg(windows)]
 const UNINSTALL_REG_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RCT-Rust";
+#[cfg(windows)]
 const APP_DISPLAY_NAME: &str = "RCT — Remote Control Terminal";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

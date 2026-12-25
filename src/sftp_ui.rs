@@ -474,12 +474,10 @@ pub fn show_sftp_pane(
             ui.set_width(inner_w);
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
 
-            // Row 1: Folder icon + "SFTP Файлы" + count pill | nav buttons
-            ui.horizontal(|ui| {
-                ui.set_min_height(26.0);
+            // Row 1: Folder icon + "SFTP Файлы" + count pill | nav buttons (responsive wrap on narrow panes)
+            let draw_sftp_title = |ui: &mut egui::Ui| {
                 let (fi_rect, _) = ui.allocate_exact_size(Vec2::new(15.0, 15.0), Sense::hover());
                 paint_folder_icon(&ui.painter_at(fi_rect), fi_rect, theme::TEXT_MUTED);
-
                 ui.label(
                     egui::RichText::new(lang.t("SFTP Файлы", "SFTP Files"))
                         .strong()
@@ -499,68 +497,62 @@ pub fn show_sftp_pane(
                                 .color(theme::TEXT_MUTED),
                         );
                     });
+            };
+            let mut nav_up = false;
+            let mut nav_home = false;
+            let mut nav_refresh = false;
+            let mut nav_cd = false;
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if loader_ui::icon_button(
-                        ui,
-                        IconKind::Terminal,
-                        "cd в консоли",
-                        26.0,
-                        connected,
-                        BtnStyle::Default,
-                    )
-                    .on_hover_text("Перейти в текущую папку в SSH-консоли слева")
-                    .clicked()
-                    {
-                        let cmd = format!("cd {}\r", shell_quote_single(&state.current_path));
-                        let _ = pty_tx.send(PtyCommand::Write(cmd.into_bytes()));
-                    }
-                    if loader_ui::icon_button(
-                        ui,
-                        IconKind::Refresh,
-                        "Обновить",
-                        26.0,
-                        connected,
-                        BtnStyle::Default,
-                    )
-                    .on_hover_text("Обновить список (F5)")
-                    .clicked()
-                    {
-                        let cur = state.current_path.clone();
-                        state.begin_nav(cur.clone());
-                        let _ = sftp_tx.send(SftpCommand::ListDir(cur));
-                    }
-                    if loader_ui::icon_button(
-                        ui,
-                        IconKind::Home,
-                        "Домой",
-                        26.0,
-                        connected,
-                        BtnStyle::Default,
-                    )
-                    .clicked()
-                    {
-                        state.begin_nav("~".to_owned());
-                        let _ = sftp_tx.send(SftpCommand::GoHome);
-                    }
-                    if loader_ui::icon_button(
-                        ui,
-                        IconKind::Up,
-                        "Вверх",
-                        26.0,
-                        connected && state.current_path != "/",
-                        BtnStyle::Default,
-                    )
-                    .on_hover_text("На уровень выше (Backspace)")
-                    .clicked()
-                    {
-                        let parent = parent_remote_path(&state.current_path);
-                        state.begin_nav(parent.clone());
-                        let _ = sftp_tx.send(SftpCommand::ListDir(parent));
-                    }
+            if inner_w >= 510.0 {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(26.0);
+                    draw_sftp_title(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        nav_cd = loader_ui::icon_button(ui, IconKind::Terminal, "cd в консоли", 26.0, connected, BtnStyle::Default)
+                            .on_hover_text("Перейти в текущую папку в SSH-консоли слева")
+                            .clicked();
+                        nav_refresh = loader_ui::icon_button(ui, IconKind::Refresh, "Обновить", 26.0, connected, BtnStyle::Default)
+                            .on_hover_text("Обновить список (F5)")
+                            .clicked();
+                        nav_home = loader_ui::icon_button(ui, IconKind::Home, "Домой", 26.0, connected, BtnStyle::Default)
+                            .clicked();
+                        nav_up = loader_ui::icon_button(ui, IconKind::Up, "Вверх", 26.0, connected && state.current_path != "/", BtnStyle::Default)
+                            .on_hover_text("На уровень выше (Backspace)")
+                            .clicked();
+                    });
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(24.0);
+                    draw_sftp_title(ui);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    nav_up = loader_ui::icon_button(ui, IconKind::Up, "Вверх", 25.0, connected && state.current_path != "/", BtnStyle::Default).clicked();
+                    nav_home = loader_ui::icon_button(ui, IconKind::Home, "Домой", 25.0, connected, BtnStyle::Default).clicked();
+                    nav_refresh = loader_ui::icon_button(ui, IconKind::Refresh, "Обновить", 25.0, connected, BtnStyle::Default).clicked();
+                    nav_cd = loader_ui::icon_button(ui, IconKind::Terminal, "cd в консоли", 25.0, connected, BtnStyle::Default).clicked();
+                });
+            }
+            if nav_cd {
+                let cmd = format!("cd {}\r", shell_quote_single(&state.current_path));
+                let _ = pty_tx.send(PtyCommand::Write(cmd.into_bytes()));
+            }
+            if nav_refresh {
+                let cur = state.current_path.clone();
+                state.begin_nav(cur.clone());
+                let _ = sftp_tx.send(SftpCommand::ListDir(cur));
+            }
+            if nav_home {
+                state.begin_nav("~".to_owned());
+                let _ = sftp_tx.send(SftpCommand::GoHome);
+            }
+            if nav_up {
+                let parent = parent_remote_path(&state.current_path);
+                state.begin_nav(parent.clone());
+                let _ = sftp_tx.send(SftpCommand::ListDir(parent));
+            }
 
             // Row 2: Clickable Breadcrumbs
             let segments = split_breadcrumbs(&state.current_path);

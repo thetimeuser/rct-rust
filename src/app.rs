@@ -74,7 +74,7 @@ struct ActiveSession {
 }
 
 impl ActiveSession {
-    fn poll_events(&mut self, ctx: &egui::Context) {
+    fn poll_events(&mut self, ctx: &egui::Context, temp_cache: &mut TempCache) {
         while let Ok(ev) = self.handle.event_rx.try_recv() {
             match ev {
                 SessionEvent::Connected { home_dir } => {
@@ -181,6 +181,20 @@ impl ActiveSession {
                     remote_path,
                     local_path,
                 } => {
+                    if let Some(tab) = self
+                        .media_state
+                        .tabs
+                        .iter()
+                        .find(|t| t.remote_path == remote_path)
+                    {
+                        temp_cache.record_cached(
+                            &tab.name,
+                            tab.size,
+                            tab.mtime,
+                            &tab.permissions,
+                            local_path.clone(),
+                        );
+                    }
                     self.media_state.on_ready(&remote_path, local_path, ctx);
                 }
                 SessionEvent::PreviewError { remote_path, error } => {
@@ -428,7 +442,7 @@ impl RctApp {
                 UpdateEvent::DownloadReady { path, .. } => {
                     // Release all open media preview handles before relaunching
                     for sess in &mut self.sessions {
-                        sess.media_state.release_all(&self.temp_cache);
+                        sess.media_state.release_all();
                     }
                     match updater::apply_update_and_relaunch(&self.install_mode, &path) {
                         Ok(()) => {
@@ -509,7 +523,7 @@ impl RctApp {
 
     fn close_tab(&mut self, tab_id: Uuid) {
         if let Some(pos) = self.sessions.iter().position(|s| s.tab_id == tab_id) {
-            self.sessions[pos].media_state.release_all(&self.temp_cache);
+            self.sessions[pos].media_state.release_all();
             self.sessions[pos].disconnect();
             self.sessions.remove(pos);
             if self.active_view == ActiveView::Session(tab_id) {
@@ -1954,7 +1968,6 @@ impl RctApp {
                     egui::Id::unique(("right_panel_tabs", sess.tab_id)),
                     &mut sess.editor_state,
                     &mut sess.media_state,
-                    &self.temp_cache,
                     sess.sftp_state.entries.len(),
                     lang,
                 );
@@ -2000,9 +2013,18 @@ impl RctApp {
                                     }
                                 }
                                 SftpUiAction::OpenMediaPreview(entry, kind) => {
-                                    let (idx, download_to) = sess
-                                        .media_state
-                                        .open_or_start_loading(&entry, kind, &self.temp_cache);
+                                    let lookup = self.temp_cache.lookup_or_prepare(
+                                        &entry.name,
+                                        entry.size,
+                                        entry.mtime,
+                                        &entry.permissions_str,
+                                    );
+                                    let (idx, download_to) = sess.media_state.open_with_cache(
+                                        &entry,
+                                        kind,
+                                        lookup,
+                                        ui.ctx(),
+                                    );
                                     sess.editor_state.active_right_tab = RightPanelTab::Media(idx);
                                     if let Some(local_path) = download_to {
                                         let _ = sess.handle.sftp_tx.send(
@@ -2065,7 +2087,7 @@ impl RctApp {
                                     );
                                 }
                                 MediaUiAction::CloseTab(ci) => {
-                                    sess.media_state.close_tab(ci, &self.temp_cache);
+                                    sess.media_state.close_tab(ci);
                                     if sess.media_state.tabs.is_empty() {
                                         sess.editor_state.active_right_tab = RightPanelTab::Files;
                                     } else {
@@ -2816,7 +2838,7 @@ impl eframe::App for RctApp {
         Self::handle_frameless_resize(&ctx);
 
         for sess in &mut self.sessions {
-            sess.poll_events(&ctx);
+            sess.poll_events(&ctx, &mut self.temp_cache);
         }
         self.poll_update_events(&ctx);
 
@@ -2853,7 +2875,7 @@ impl eframe::App for RctApp {
 impl Drop for RctApp {
     fn drop(&mut self) {
         for sess in &mut self.sessions {
-            sess.media_state.release_all(&self.temp_cache);
+            sess.media_state.release_all();
             sess.disconnect();
         }
     }

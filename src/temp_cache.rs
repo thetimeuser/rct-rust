@@ -1,4 +1,5 @@
 use crate::win_drag::sanitize_win_filename;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -62,8 +63,25 @@ fn cleanup_stale_in_dir(base: &Path, current_pid: u32) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedPreviewMeta {
+    pub file_name: String,
+    pub size: u64,
+    pub mtime: Option<u32>,
+    pub permissions: String,
+    pub local_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheLookup {
+    Hit(PathBuf),
+    Stale(PathBuf),
+    Miss(PathBuf),
+}
+
 pub struct TempCache {
     session_dir: PathBuf,
+    entries: HashMap<String, CachedPreviewMeta>,
 }
 
 impl TempCache {
@@ -71,24 +89,62 @@ impl TempCache {
         let base = base_cache_dir();
         let session_dir = base.join(format!("session_{}_{}", std::process::id(), Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&session_dir);
-        Self { session_dir }
-    }
-
-    pub fn allocate_preview_path(&self, remote_path: &str) -> PathBuf {
-        let _ = std::fs::create_dir_all(&self.session_dir);
-        let raw_name = remote_path
-            .rsplit('/')
-            .next()
-            .unwrap_or("preview.bin");
-        let clean = sanitize_win_filename(raw_name);
-        let short = &Uuid::new_v4().simple().to_string()[..8];
-        self.session_dir.join(format!("{short}_{clean}"))
-    }
-
-    pub fn remove_file(&self, path: &Path) {
-        if path.starts_with(&self.session_dir) {
-            let _ = std::fs::remove_file(path);
+        Self {
+            session_dir,
+            entries: HashMap::new(),
         }
+    }
+
+    pub fn lookup_or_prepare(
+        &self,
+        file_name: &str,
+        size: u64,
+        mtime: Option<u32>,
+        permissions: &str,
+    ) -> CacheLookup {
+        let _ = std::fs::create_dir_all(&self.session_dir);
+        let clean = sanitize_win_filename(file_name);
+        let local_path = self.session_dir.join(&clean);
+        let key = file_name.to_lowercase();
+
+        if let Some(cached) = self.entries.get(&key) {
+            if cached.local_path.is_file()
+                && std::fs::metadata(&cached.local_path).is_ok_and(|m| m.len() == size)
+                && cached.size == size
+                && cached.mtime == mtime
+                && cached.permissions == permissions
+            {
+                return CacheLookup::Hit(cached.local_path.clone());
+            }
+            return CacheLookup::Stale(local_path);
+        }
+
+        if local_path.is_file() {
+            CacheLookup::Stale(local_path)
+        } else {
+            CacheLookup::Miss(local_path)
+        }
+    }
+
+    pub fn record_cached(
+        &mut self,
+        file_name: &str,
+        size: u64,
+        mtime: Option<u32>,
+        permissions: &str,
+        local_path: PathBuf,
+    ) {
+        let key = file_name.to_lowercase();
+        self.entries.insert(
+            key,
+            CachedPreviewMeta {
+                file_name: file_name.to_owned(),
+                size,
+                mtime,
+                permissions: permissions.to_owned(),
+                local_path,
+            },
+        );
     }
 }
 
@@ -126,14 +182,44 @@ mod tests {
         assert!(!corrupt_dir.exists(), "corrupt dir must be removed");
         assert!(alive_dir.exists(), "current PID dir must stay alive");
         let _ = std::fs::remove_dir_all(&test_base);
+    }
 
+    #[test]
+    fn cache_hits_on_matching_meta_and_invalidates_on_change() {
         let session_path;
         {
-            let cache = TempCache::new();
-            let p = cache.allocate_preview_path("/root/test:song?.mp3");
+            let mut cache = TempCache::new();
+            let p = match cache.lookup_or_prepare("track.mp3", 5, Some(1000), "-rw-r--r--") {
+                CacheLookup::Miss(path) => path,
+                other => panic!("expected Miss, got {other:?}"),
+            };
             std::fs::write(&p, b"audio").unwrap();
-            assert!(p.exists());
             session_path = p.parent().unwrap().to_path_buf();
+
+            cache.record_cached("track.mp3", 5, Some(1000), "-rw-r--r--", p.clone());
+
+            // Same name + metadata -> Hit
+            assert_eq!(
+                cache.lookup_or_prepare("track.mp3", 5, Some(1000), "-rw-r--r--"),
+                CacheLookup::Hit(p.clone())
+            );
+            // Changed size -> Stale
+            assert_eq!(
+                cache.lookup_or_prepare("track.mp3", 6, Some(1000), "-rw-r--r--"),
+                CacheLookup::Stale(p.clone())
+            );
+            // Changed mtime -> Stale
+            assert_eq!(
+                cache.lookup_or_prepare("track.mp3", 5, Some(1001), "-rw-r--r--"),
+                CacheLookup::Stale(p.clone())
+            );
+            // Changed permissions -> Stale
+            assert_eq!(
+                cache.lookup_or_prepare("track.mp3", 5, Some(1000), "-rwxr--r--"),
+                CacheLookup::Stale(p.clone())
+            );
+            // File must still exist while TempCache is alive
+            assert!(p.exists());
         }
         assert!(!session_path.exists(), "Drop must delete session cache dir");
     }

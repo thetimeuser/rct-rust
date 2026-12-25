@@ -2,12 +2,12 @@
 
 # RCT — Remote Control Terminal
 
-**Нативный Windows SSH & SFTP клиент на чистом Rust с объединённым интерфейсом консоли, файлового менеджера, редактора кода и предпросмотра медиа.**
+**Кроссплатформенный SSH & SFTP клиент на чистом Rust с объединённым интерфейсом консоли, файлового менеджера, редактора кода и предпросмотра медиа.**
 
 [![Release](https://img.shields.io/github/v/release/thetimeuser/rct-rust?style=flat-square&color=3b82f6)](https://github.com/thetimeuser/rct-rust/releases)
 [![Build Release](https://img.shields.io/github/actions/workflow/status/thetimeuser/rct-rust/release.yml?style=flat-square&label=release)](https://github.com/thetimeuser/rct-rust/actions/workflows/release.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x86__64-0078D6?style=flat-square&logo=windows)](https://github.com/thetimeuser/rct-rust/releases)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-0078D6?style=flat-square)](https://github.com/thetimeuser/rct-rust/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](LICENSE)
 
 <br />
@@ -36,14 +36,22 @@
 
 ## Установка
 
-### Готовые сборки (Windows x86_64)
+### Готовые сборки
 
-Перейдите в раздел **[Releases](https://github.com/thetimeuser/rct-rust/releases/latest)** и выберите вариант:
+Перейдите в раздел **[Releases](https://github.com/thetimeuser/rct-rust/releases/latest)** и выберите свою платформу:
 
-- **`rct_0.1.2_stable.exe`** — установщик в Windows: создаёт запись в реестре («Установленные приложения»), ярлыки в меню «Пуск» (поиск Windows) и на рабочем столе, поддерживает удаление и дифференциальные автообновления.
-- **`rct_0.1.2_portable.exe`** — переносимая версия без установки (просто запустите).
+- **Windows (x86_64)**
+  - **`rct_0.1.2fix_stable.exe`** — установщик: запись в реестре («Установленные приложения»), ярлыки в меню «Пуск» и на рабочем столе, дифференциальные автообновления.
+  - **`rct_0.1.2fix_portable.exe`** — переносимая версия без установки.
+- **Linux (x86_64)**
+  - **`rct_0.1.2fix_linux_x86_64.tar.gz`** — архив с бинарником `rct_rust`.
+- **macOS (Apple Silicon / Intel)**
+  - **`rct_0.1.2fix_macos_arm64.tar.gz`** — сборка для Apple Silicon (M1–M4).
+  - **`rct_0.1.2fix_macos_x86_64.tar.gz`** — сборка для Intel Mac.
 
-Контрольные суммы доступны в `SHA256SUMS.txt`.
+> На Linux и macOS работают SSH-консоль, SFTP, редактор кода и архивы; нативный предпросмотр медиа (Media Foundation / WIC), OLE Drag-and-Drop и автообновление (WinHTTP) пока доступны только на Windows.
+
+Контрольные суммы всех сборок доступны в `SHA256SUMS.txt`.
 
 ### Сборка из исходников
 

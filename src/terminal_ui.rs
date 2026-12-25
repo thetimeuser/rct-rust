@@ -212,7 +212,7 @@ pub fn show_terminal(
     let prev_spacing_y = ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y = 0.0;
 
-    // Header toolbar matching the modern two-line SSH Console card header
+    // Header toolbar matching the modern two-line SSH Console card header (responsive wrap on narrow panes)
     egui::Frame::new()
         .fill(theme::BG_SURFACE)
         .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
@@ -224,11 +224,8 @@ pub fn show_terminal(
         })
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.set_min_height(38.0);
-                ui.spacing_mut().item_spacing.x = 6.0;
-
-                // Left two-line title block
+            let hdr_w = ui.available_width();
+            let draw_title = |ui: &mut egui::Ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.horizontal(|ui| {
@@ -276,75 +273,129 @@ pub fn show_terminal(
                             .color(theme::TEXT_MUTED),
                     );
                 });
+            };
 
-                // Right action pill buttons with crisp icons
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut act_paste = false;
+            let mut act_copy = false;
+            let mut act_clear = false;
+            let mut act_settings = false;
+
+            if hdr_w >= 540.0 {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(38.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if loader_ui::icon_button(
-                        ui,
-                        IconKind::Settings,
-                        lang.t("Настройки", "Settings"),
-                        28.0,
-                        true,
-                        BtnStyle::Default,
-                    )
-                    .on_hover_text(lang.t("Настройки приложения, язык, шрифт и обновления", "App settings, language, font & updates"))
-                    .clicked()
-                    {
-                        settings_clicked = true;
-                    }
-                    if loader_ui::icon_button(
-                        ui,
-                        IconKind::Clear,
-                        lang.t("Очистить", "Clear"),
-                        28.0,
-                        true,
-                        BtnStyle::Default,
-                    )
-                    .on_hover_text(lang.t("Очистить экран терминала", "Clear terminal screen"))
-                    .clicked()
-                    {
-                        if let Ok(mut p) = parser.lock() {
-                            p.process(b"\x1b[2J\x1b[H");
-                            p.screen_mut().clear_scrollback();
-                        }
-                        state.request_focus = true;
-                    }
-                    if loader_ui::icon_button(
-                        ui,
-                        IconKind::Copy,
-                        lang.t("Копировать", "Copy"),
-                        28.0,
-                        true,
-                        BtnStyle::Default,
-                    )
-                    .on_hover_text(lang.t("Скопировать текст видимого экрана (Ctrl+Shift+C)", "Copy visible screen (Ctrl+Shift+C)"))
-                    .clicked()
-                    {
-                        let text = parser
-                            .lock()
-                            .map(|p| p.screen().contents())
-                            .unwrap_or_default();
-                        ui.ctx().copy_text(text);
-                        state.request_focus = true;
-                    }
-                    if loader_ui::icon_button(
+                    draw_title(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        act_settings = loader_ui::icon_button(
+                            ui,
+                            IconKind::Settings,
+                            lang.t("Настройки", "Settings"),
+                            28.0,
+                            true,
+                            BtnStyle::Default,
+                        )
+                        .on_hover_text(lang.t("Настройки приложения, язык, шрифт и обновления", "App settings, language, font & updates"))
+                        .clicked();
+                        act_clear = loader_ui::icon_button(
+                            ui,
+                            IconKind::Clear,
+                            lang.t("Очистить", "Clear"),
+                            28.0,
+                            true,
+                            BtnStyle::Default,
+                        )
+                        .on_hover_text(lang.t("Очистить экран терминала", "Clear terminal screen"))
+                        .clicked();
+                        act_copy = loader_ui::icon_button(
+                            ui,
+                            IconKind::Copy,
+                            lang.t("Копировать", "Copy"),
+                            28.0,
+                            true,
+                            BtnStyle::Default,
+                        )
+                        .on_hover_text(lang.t("Скопировать текст видимого экрана (Ctrl+Shift+C)", "Copy visible screen (Ctrl+Shift+C)"))
+                        .clicked();
+                        act_paste = loader_ui::icon_button(
+                            ui,
+                            IconKind::Paste,
+                            lang.t("Вставить", "Paste"),
+                            28.0,
+                            true,
+                            BtnStyle::Default,
+                        )
+                        .on_hover_text(lang.t("Вставить текст из буфера обмена (Ctrl+V)", "Paste from clipboard (Ctrl+V)"))
+                        .clicked();
+                    });
+                });
+            } else {
+                draw_title(ui);
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    act_paste = loader_ui::icon_button(
                         ui,
                         IconKind::Paste,
                         lang.t("Вставить", "Paste"),
-                        28.0,
+                        26.0,
                         true,
                         BtnStyle::Default,
                     )
-                    .on_hover_text(lang.t("Вставить текст из буфера обмена (Ctrl+V)", "Paste from clipboard (Ctrl+V)"))
-                    .clicked()
-                    {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-                        state.request_focus = true;
-                        state.pending_paste_hint = true;
-                    }
+                    .clicked();
+                    act_copy = loader_ui::icon_button(
+                        ui,
+                        IconKind::Copy,
+                        lang.t("Копировать", "Copy"),
+                        26.0,
+                        true,
+                        BtnStyle::Default,
+                    )
+                    .clicked();
+                    act_clear = loader_ui::icon_button(
+                        ui,
+                        IconKind::Clear,
+                        lang.t("Очистить", "Clear"),
+                        26.0,
+                        true,
+                        BtnStyle::Default,
+                    )
+                    .clicked();
+                    act_settings = loader_ui::icon_button(
+                        ui,
+                        IconKind::Settings,
+                        lang.t("Настройки", "Settings"),
+                        26.0,
+                        true,
+                        BtnStyle::Default,
+                    )
+                    .clicked();
                 });
-            });
+            }
+
+            if act_settings {
+                settings_clicked = true;
+            }
+            if act_clear {
+                if let Ok(mut p) = parser.lock() {
+                    p.process(b"\x1b[2J\x1b[H");
+                    p.screen_mut().clear_scrollback();
+                }
+                state.request_focus = true;
+            }
+            if act_copy {
+                let text = parser
+                    .lock()
+                    .map(|p| p.screen().contents())
+                    .unwrap_or_default();
+                ui.ctx().copy_text(text);
+                state.request_focus = true;
+            }
+            if act_paste {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                state.request_focus = true;
+                state.pending_paste_hint = true;
+            }
         });
 
     // Terminal viewport area: reserve bottom FOOTER_H for the SSH status footer.

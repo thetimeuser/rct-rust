@@ -410,7 +410,6 @@ pub fn show_right_panel_tabs(
     id_salt: egui::Id,
     state: &mut EditorPaneState,
     media_state: &mut crate::media_ui::MediaPreviewState,
-    temp_cache: &crate::temp_cache::TempCache,
     sftp_count: usize,
     lang: crate::i18n::Language,
 ) {
@@ -719,7 +718,7 @@ pub fn show_right_panel_tabs(
         state.request_close_tab(idx);
     }
     if let Some(midx) = close_media_req {
-        media_state.close_tab(midx, temp_cache);
+        media_state.close_tab(midx);
         if let RightPanelTab::Media(cur) = state.active_right_tab {
             if media_state.tabs.is_empty() {
                 state.active_right_tab = RightPanelTab::Files;
@@ -767,74 +766,110 @@ pub fn show_editor_pane(
         .show(ui, |ui| {
             let inner_w = (pane_w - 22.0).max(180.0);
             ui.set_width(inner_w);
-            ui.horizontal(|ui| {
-                ui.set_min_height(26.0);
-                ui.spacing_mut().item_spacing.x = 6.0;
+            let is_loading = state.tabs[active_idx].loading;
+            let is_dirty = state.tabs[active_idx].is_dirty();
+            let is_saving = state.tabs[active_idx].saving;
+            let save_label = if is_saving {
+                "Сохранение..."
+            } else if is_dirty {
+                "Сохранить * (Ctrl+S)"
+            } else {
+                "Сохранить (Ctrl+S)"
+            };
+            let eol = if state.tabs[active_idx].is_crlf {
+                "CRLF"
+            } else {
+                "LF"
+            };
+            let lang_name = state.tabs[active_idx].lang.display_name();
 
-                let is_loading = state.tabs[active_idx].loading;
-                let is_dirty = state.tabs[active_idx].is_dirty();
-                let is_saving = state.tabs[active_idx].saving;
-                let save_label = if is_saving {
-                    "Сохранение..."
-                } else if is_dirty {
-                    "Сохранить * (Ctrl+S)"
-                } else {
-                    "Сохранить (Ctrl+S)"
-                };
-                if ui
-                    .add_enabled(
-                        connected && !is_saving && !is_loading,
-                        theme::primary_button_sized(save_label, Vec2::new(0.0, 26.0)),
-                    )
-                    .clicked()
-                {
-                    save_clicked = true;
-                }
-                if ui
-                    .add_enabled(
-                        connected && !is_loading,
-                        theme::regular_button_sized("Перезагрузить", Vec2::new(0.0, 26.0)),
-                    )
-                    .clicked()
-                {
-                    reload_clicked = true;
-                }
-                if ui
-                    .add_enabled(
-                        !is_loading,
-                        theme::regular_button_sized("Поиск", Vec2::new(0.0, 26.0)),
-                    )
-                    .on_hover_text("Найти / заменить (Ctrl+F)")
-                    .clicked()
-                {
-                    state.show_find = !state.show_find;
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
+            if inner_w >= 540.0 {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(26.0);
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     if ui
-                        .add(theme::regular_button_sized("A+", Vec2::new(28.0, 26.0)))
+                        .add_enabled(
+                            connected && !is_saving && !is_loading,
+                            theme::primary_button_sized(save_label, Vec2::new(0.0, 26.0)),
+                        )
                         .clicked()
                     {
-                        state.font_size = (state.font_size + 1.0).min(24.0);
+                        save_clicked = true;
                     }
                     if ui
-                        .add(theme::regular_button_sized("A-", Vec2::new(28.0, 26.0)))
+                        .add_enabled(
+                            connected && !is_loading,
+                            theme::regular_button_sized("Перезагрузить", Vec2::new(0.0, 26.0)),
+                        )
                         .clicked()
                     {
-                        state.font_size = (state.font_size - 1.0).max(10.0);
+                        reload_clicked = true;
                     }
-                    let eol = if state.tabs[active_idx].is_crlf {
-                        "CRLF"
-                    } else {
-                        "LF"
-                    };
                     if ui
-                        .add(theme::regular_button_sized(eol, Vec2::new(46.0, 26.0)))
-                        .on_hover_text("Переключить формат переносов строк")
+                        .add_enabled(
+                            !is_loading,
+                            theme::regular_button_sized("Поиск", Vec2::new(0.0, 26.0)),
+                        )
+                        .on_hover_text("Найти / заменить (Ctrl+F)")
                         .clicked()
                     {
-                        toggle_eol = true;
+                        state.show_find = !state.show_find;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if ui.add(theme::regular_button_sized("A+", Vec2::new(28.0, 26.0))).clicked() {
+                            state.font_size = (state.font_size + 1.0).min(24.0);
+                        }
+                        if ui.add(theme::regular_button_sized("A-", Vec2::new(28.0, 26.0))).clicked() {
+                            state.font_size = (state.font_size - 1.0).max(10.0);
+                        }
+                        if ui
+                            .add(theme::regular_button_sized(eol, Vec2::new(46.0, 26.0)))
+                            .on_hover_text("Переключить формат переносов строк")
+                            .clicked()
+                        {
+                            toggle_eol = true;
+                        }
+                        egui::Frame::new()
+                            .fill(theme::BG_SURFACE_ALT)
+                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(egui::Margin::symmetric(7, 4))
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(lang_name).size(11.0).color(theme::ACCENT_BLUE_HOVER));
+                            });
+                    });
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    if ui
+                        .add_enabled(
+                            connected && !is_saving && !is_loading,
+                            theme::primary_button_sized(save_label, Vec2::new(0.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        save_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            connected && !is_loading,
+                            theme::regular_button_sized("Перезагрузить", Vec2::new(0.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        reload_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !is_loading,
+                            theme::regular_button_sized("Поиск", Vec2::new(0.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        state.show_find = !state.show_find;
                     }
                     egui::Frame::new()
                         .fill(theme::BG_SURFACE_ALT)
@@ -842,14 +877,19 @@ pub fn show_editor_pane(
                         .corner_radius(CornerRadius::same(5))
                         .inner_margin(egui::Margin::symmetric(7, 4))
                         .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(state.tabs[active_idx].lang.display_name())
-                                    .size(11.0)
-                                    .color(theme::ACCENT_BLUE_HOVER),
-                            );
+                            ui.label(egui::RichText::new(lang_name).size(11.0).color(theme::ACCENT_BLUE_HOVER));
                         });
+                    if ui.add(theme::regular_button_sized(eol, Vec2::new(46.0, 26.0))).clicked() {
+                        toggle_eol = true;
+                    }
+                    if ui.add(theme::regular_button_sized("A-", Vec2::new(28.0, 26.0))).clicked() {
+                        state.font_size = (state.font_size - 1.0).max(10.0);
+                    }
+                    if ui.add(theme::regular_button_sized("A+", Vec2::new(28.0, 26.0))).clicked() {
+                        state.font_size = (state.font_size + 1.0).min(24.0);
+                    }
                 });
-            });
+            }
         });
 
     if toggle_eol {

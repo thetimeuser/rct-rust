@@ -2,6 +2,27 @@
 
 Полная история изменений, архитектурных решений и правок по релизам. Сокращённая версия для пользователей и GitHub Releases лежит в [`../CHANGELOG.md`](../CHANGELOG.md).
 
+## v0.1.2fix — 2026-12-25
+- **Точная синхронизация аудио и видео (устранено опережение ~0.1 с) (`src/media_engine.rs`)**:
+  - `WaveOutSink` переведён с неточных флагов `WHDR_DONE` (которые WinMM выставляет заранее при копировании в буфер WASAPI) на аппаратную позицию `waveOutGetPosition(TIME_SAMPLES)` с откатом на `written_out_frames - in_flight_frames`.
+  - В `audio_thread` убрано обрезание отрицательных AAC priming-таймстампов (`a_ts / 10`), привязка `VideoClock` ведётся напрямую к реально проигранным аппаратным сэмплам (`played_frames * speed`).
+  - В `video_thread` конвертация BGRA → RGBA перенесена **до** сна по PTS, добавлен `VIDEO_PRESENT_LEAD_US = 12_000` (компенсация `request_repaint` + заливки текстуры + swapchain) и сужен deadband подтяжки часов до 15 мс.
+  - В аудиоплеере курсор waveform и эквалайзер также синхронизированы с `waveOutGetPosition(TIME_SAMPLES)`.
+- **Громкость без влияния на скорость видео (`src/media_engine.rs`)**:
+  - `VideoPlayerHandle` хранит `Arc<VideoClock>`: `SetVolume`, `SetMute`, `SetLoop` пишутся напрямую в атомики и не прерывают PTS-ожидание `video_thread`.
+  - Добавлено плавное сглаживание громкости (`apply_gain_smooth`) на каждый 20-мс чанк без щелчков.
+- **Скорость воспроизведения без сдвига тона — pure-Rust WSOLA (`src/media_engine.rs`)**:
+  - Реализован `WsolaStretcher` (окно Ханна 50% COLA + кросс-корреляция фазы ±5 мс) для обоих плееров: оригинальный тон голоса и музыки сохраняется на `0.75x / 1.25x / 1.5x / 2.0x`, при `1.0x` — прямой байпас.
+  - `VideoClock` переведён на единый `Mutex<ClockInner>`; `set_speed_and_resync` сбрасывает очередь `WaveOutSink` (6 слотов × ~20 мс), чистит WSOLA и пересинхронизирует оба потока.
+- **Умный кэш предпросмотра (`src/temp_cache.rs`)**:
+  - Временные файлы сохраняются при закрытии вкладки в пределах сессии, при повторном открытии проверяются имя и метаданные `(size, mtime, permissions)`: совпадение — мгновенное открытие без повторного скачивания, отличие — замена файла. При выходе из приложения и после аварийного завершения всё удаляется.
+- **Адаптивные тулбары (`src/media_ui.rs`, `src/terminal_ui.rs`, `src/sftp_ui.rs`, `src/editor_ui.rs`)**:
+  - Исправлено наслоение кнопок при сжатии окна.
+- **Кроссплатформенные сборки Linux и macOS**:
+  - Добавлены `#[cfg(windows)]` гарды в `src/media_engine.rs`, `src/updater.rs`, `src/bin/rct_installer.rs` для чистой сборки под Linux/macOS без предупреждений (`-D warnings`).
+  - Расширен `parse_semver` в `src/updater.rs` для поддержки суффиксов `fix` (`0.1.2fix`, `0.1.2fix2`).
+  - Обновлены `.github/workflows/ci.yml` и `.github/workflows/release.yml`: сборка Windows (`portable` + `stable`), Linux (`x86_64`), macOS (`arm64` + `x86_64`) и единый `SHA256SUMS.txt`.
+
 ## v0.1.2 — 2026-12-25
 - **Предпросмотр медиа прямо в приложении (`src/media_meta.rs`, `src/media_engine.rs`, `src/media_ui.rs`)**:
   - Поддержка форматов аудио (`mp3`, `wav`, `flac`, `ogg`, `opus`, `m4a`, `aac`, `wma`), видео (`mp4`, `m4v`, `mkv`, `mov`, `avi`, `wmv`, `webm`) и изображений (`png`, `jpg`, `jpeg`, `webp`, `gif`, `bmp`, `ico`, `tif`, `tiff`).

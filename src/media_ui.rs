@@ -7,7 +7,7 @@ use crate::media_meta::{ImageMetadata, MediaKind};
 use crate::settings::AppSettings;
 use crate::sftp_ui::format_size;
 use crate::ssh::RemoteEntry;
-use crate::temp_cache::TempCache;
+use crate::temp_cache::CacheLookup;
 use crate::theme;
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{
@@ -147,23 +147,68 @@ pub struct MediaPreviewState {
 }
 
 impl MediaPreviewState {
-    pub fn open_or_start_loading(
+    /// Opens an existing tab (updating/re-downloading if metadata changed) or creates a new tab
+    /// backed by `cache_lookup`. Returns `(tab_index, Option<download_local_path>)`.
+    pub fn open_with_cache(
         &mut self,
         entry: &RemoteEntry,
         kind: MediaKind,
-        cache: &TempCache,
+        cache_lookup: CacheLookup,
+        ctx: &egui::Context,
     ) -> (usize, Option<PathBuf>) {
         if let Some(pos) = self
             .tabs
             .iter()
             .position(|t| t.remote_path == entry.full_path)
         {
-            return (pos, None);
+            let tab = &mut self.tabs[pos];
+            let unchanged = tab.size == entry.size
+                && tab.mtime == entry.mtime
+                && tab.permissions == entry.permissions_str;
+            if unchanged && tab.error.is_none() {
+                return (pos, None);
+            }
+            tab.release_resources();
+            tab.size = entry.size;
+            tab.mtime = entry.mtime;
+            tab.permissions = entry.permissions_str.clone();
+            let dest = match cache_lookup {
+                CacheLookup::Hit(p) => {
+                    self.on_ready(&entry.full_path, p, ctx);
+                    return (pos, None);
+                }
+                CacheLookup::Stale(p) | CacheLookup::Miss(p) => p,
+            };
+            let _ = std::fs::remove_file(&dest);
+            let tab = &mut self.tabs[pos];
+            tab.loading = true;
+            tab.done_bytes = 0;
+            tab.total_bytes = entry.size;
+            tab.error = None;
+            tab.local_path = Some(dest.clone());
+            return (pos, Some(dest));
         }
-        let local_path = cache.allocate_preview_path(&entry.full_path);
-        self.tabs
-            .push(MediaTab::new_loading(entry, kind, local_path.clone()));
-        (self.tabs.len() - 1, Some(local_path))
+
+        match cache_lookup {
+            CacheLookup::Hit(local_path) => {
+                self.tabs
+                    .push(MediaTab::new_loading(entry, kind, local_path.clone()));
+                let idx = self.tabs.len() - 1;
+                self.on_ready(&entry.full_path, local_path, ctx);
+                (idx, None)
+            }
+            CacheLookup::Stale(local_path) => {
+                let _ = std::fs::remove_file(&local_path);
+                self.tabs
+                    .push(MediaTab::new_loading(entry, kind, local_path.clone()));
+                (self.tabs.len() - 1, Some(local_path))
+            }
+            CacheLookup::Miss(local_path) => {
+                self.tabs
+                    .push(MediaTab::new_loading(entry, kind, local_path.clone()));
+                (self.tabs.len() - 1, Some(local_path))
+            }
+        }
     }
 
     pub fn on_progress(&mut self, remote_path: &str, done: u64, total: u64) {
@@ -220,22 +265,18 @@ impl MediaPreviewState {
         }
     }
 
-    pub fn close_tab(&mut self, idx: usize, cache: &TempCache) {
+    /// Closes the tab and releases playback/OS file handles, keeping the cached file on disk
+    /// for instant metadata-verified reopening until the application exits.
+    pub fn close_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
             let mut tab = self.tabs.remove(idx);
             tab.release_resources();
-            if let Some(p) = tab.local_path.take() {
-                cache.remove_file(&p);
-            }
         }
     }
 
-    pub fn release_all(&mut self, cache: &TempCache) {
+    pub fn release_all(&mut self) {
         for mut tab in self.tabs.drain(..) {
             tab.release_resources();
-            if let Some(p) = tab.local_path.take() {
-                cache.remove_file(&p);
-            }
         }
     }
 }
@@ -322,39 +363,23 @@ pub fn show_media_pane(
         .show(ui, |ui| {
             let inner_w = (pane_w - 22.0).max(180.0);
             ui.set_width(inner_w);
-            ui.horizontal(|ui| {
-                ui.set_min_height(28.0);
-                ui.spacing_mut().item_spacing.x = 5.0;
 
-                if loader_ui::icon_button(
-                    ui,
-                    IconKind::Back,
-                    lang.t("К файлам", "Files"),
-                    26.0,
-                    true,
-                    BtnStyle::Default,
-                )
-                .clicked()
-                {
-                    action = Some(MediaUiAction::BackToFiles);
+            let wrap_threshold = if tab_kind == MediaKind::Audio {
+                760.0
+            } else {
+                640.0
+            };
+
+            let render_left = |ui: &mut egui::Ui, state: &mut MediaPreviewState, action: &mut Option<MediaUiAction>| {
+                if loader_ui::icon_button(ui, IconKind::Back, lang.t("К файлам", "Files"), 26.0, true, BtnStyle::Default).clicked() {
+                    *action = Some(MediaUiAction::BackToFiles);
                 }
-
-                if loader_ui::icon_button(
-                    ui,
-                    IconKind::Refresh,
-                    lang.t("Перезагрузить", "Reload"),
-                    26.0,
-                    !tab_loading,
-                    BtnStyle::Default,
-                )
-                .clicked()
-                {
+                if loader_ui::icon_button(ui, IconKind::Refresh, lang.t("Перезагрузить", "Reload"), 26.0, !tab_loading, BtnStyle::Default).clicked() {
                     let tab = &state.tabs[tab_idx];
                     if let Some(lp) = tab.local_path.clone() {
-                        action = Some(MediaUiAction::Reload(tab.remote_path.clone(), lp));
+                        *action = Some(MediaUiAction::Reload(tab.remote_path.clone(), lp));
                     }
                 }
-
                 let tab = &mut state.tabs[tab_idx];
                 if loader_ui::icon_button(
                     ui,
@@ -362,11 +387,7 @@ pub fn show_media_pane(
                     lang.t("Информация", "Info"),
                     26.0,
                     true,
-                    if tab.show_info {
-                        BtnStyle::Primary
-                    } else {
-                        BtnStyle::Default
-                    },
+                    if tab.show_info { BtnStyle::Primary } else { BtnStyle::Default },
                 )
                 .clicked()
                 {
@@ -375,7 +396,6 @@ pub fn show_media_pane(
                         tab.show_tags = false;
                     }
                 }
-
                 if tab.kind == MediaKind::Audio {
                     if loader_ui::icon_button(
                         ui,
@@ -383,11 +403,7 @@ pub fn show_media_pane(
                         lang.t("Теги / ID3", "Tags / ID3"),
                         26.0,
                         true,
-                        if tab.show_tags {
-                            BtnStyle::Primary
-                        } else {
-                            BtnStyle::Default
-                        },
+                        if tab.show_tags { BtnStyle::Primary } else { BtnStyle::Default },
                     )
                     .clicked()
                     {
@@ -396,47 +412,32 @@ pub fn show_media_pane(
                             tab.show_info = false;
                         }
                     }
-
                     if loader_ui::icon_button(
                         ui,
                         IconKind::Equalizer,
                         lang.t("Эквалайзер", "Equalizer"),
                         26.0,
                         true,
-                        if tab.show_equalizer {
-                            BtnStyle::Primary
-                        } else {
-                            BtnStyle::Default
-                        },
+                        if tab.show_equalizer { BtnStyle::Primary } else { BtnStyle::Default },
                     )
                     .clicked()
                     {
                         tab.show_equalizer = !tab.show_equalizer;
                     }
                 }
-
                 if tab.kind == MediaKind::Image && !tab.loading {
-                    if ui
-                        .add(theme::regular_button_sized("−", Vec2::new(24.0, 26.0)))
-                        .clicked()
-                    {
+                    if ui.add(theme::regular_button_sized("−", Vec2::new(24.0, 26.0))).clicked() {
                         tab.zoom = (tab.zoom / 1.25).clamp(0.1, 8.0);
                     }
                     if ui
-                        .add(theme::regular_button_sized(
-                            &format!("{}%", (tab.zoom * 100.0).round() as u32),
-                            Vec2::new(48.0, 26.0),
-                        ))
+                        .add(theme::regular_button_sized(&format!("{}%", (tab.zoom * 100.0).round() as u32), Vec2::new(48.0, 26.0)))
                         .on_hover_text(lang.t("Сбросить масштаб", "Reset zoom"))
                         .clicked()
                     {
                         tab.zoom = 1.0;
                         tab.pan = Vec2::ZERO;
                     }
-                    if ui
-                        .add(theme::regular_button_sized("+", Vec2::new(24.0, 26.0)))
-                        .clicked()
-                    {
+                    if ui.add(theme::regular_button_sized("+", Vec2::new(24.0, 26.0))).clicked() {
                         tab.zoom = (tab.zoom * 1.25).clamp(0.1, 8.0);
                     }
                     if ui
@@ -447,25 +448,19 @@ pub fn show_media_pane(
                         tab.rotation_steps = (tab.rotation_steps + 1) % 4;
                     }
                 }
+            };
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
+            let render_play_btn = |ui: &mut egui::Ui, state: &MediaPreviewState| {
+                if matches!(tab_kind, MediaKind::Audio | MediaKind::Video) && !tab_loading {
+                    let lbl = if is_playing {
+                        lang.t("Пауза (Пробел)", "Pause (Space)")
+                    } else {
+                        lang.t("Пуск (Пробел)", "Play (Space)")
+                    };
                     if loader_ui::icon_button(
                         ui,
-                        IconKind::Close,
-                        lang.t("Закрыть", "Close"),
-                        26.0,
-                        true,
-                        BtnStyle::Default,
-                    )
-                    .clicked()
-                    {
-                        action = Some(MediaUiAction::CloseTab(tab_idx));
-                    }
-                    if loader_ui::icon_button(
-                        ui,
-                        IconKind::Download,
-                        lang.t("Скачать", "Download"),
+                        if is_playing { IconKind::Pause } else { IconKind::Play },
+                        lbl,
                         26.0,
                         true,
                         BtnStyle::Default,
@@ -473,41 +468,46 @@ pub fn show_media_pane(
                     .clicked()
                     {
                         let t = &state.tabs[tab_idx];
-                        action = Some(MediaUiAction::Download(
-                            t.remote_path.clone(),
-                            t.name.clone(),
-                        ));
-                    }
-                    if matches!(tab_kind, MediaKind::Audio | MediaKind::Video) && !tab_loading {
-                        let lbl = if is_playing {
-                            lang.t("Пауза (Пробел)", "Pause (Space)")
-                        } else {
-                            lang.t("Пуск (Пробел)", "Play (Space)")
-                        };
-                        if loader_ui::icon_button(
-                            ui,
-                            if is_playing {
-                                IconKind::Pause
-                            } else {
-                                IconKind::Play
-                            },
-                            lbl,
-                            26.0,
-                            true,
-                            BtnStyle::Default,
-                        )
-                        .clicked()
-                        {
-                            let t = &state.tabs[tab_idx];
-                            if let Some(ref a) = t.audio {
-                                a.send(MediaCommand::TogglePlay);
-                            } else if let Some(ref v) = t.video {
-                                v.send(MediaCommand::TogglePlay);
-                            }
+                        if let Some(ref a) = t.audio {
+                            a.send(MediaCommand::TogglePlay);
+                        } else if let Some(ref v) = t.video {
+                            v.send(MediaCommand::TogglePlay);
                         }
                     }
+                }
+            };
+
+            if inner_w >= wrap_threshold {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(28.0);
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    render_left(ui, state, &mut action);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if loader_ui::icon_button(ui, IconKind::Close, lang.t("Закрыть", "Close"), 26.0, true, BtnStyle::Default).clicked() {
+                            action = Some(MediaUiAction::CloseTab(tab_idx));
+                        }
+                        if loader_ui::icon_button(ui, IconKind::Download, lang.t("Скачать", "Download"), 26.0, true, BtnStyle::Default).clicked() {
+                            let t = &state.tabs[tab_idx];
+                            action = Some(MediaUiAction::Download(t.remote_path.clone(), t.name.clone()));
+                        }
+                        render_play_btn(ui, state);
+                    });
                 });
-            });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    render_left(ui, state, &mut action);
+                    render_play_btn(ui, state);
+                    if loader_ui::icon_button(ui, IconKind::Download, lang.t("Скачать", "Download"), 26.0, true, BtnStyle::Default).clicked() {
+                        let t = &state.tabs[tab_idx];
+                        action = Some(MediaUiAction::Download(t.remote_path.clone(), t.name.clone()));
+                    }
+                    if loader_ui::icon_button(ui, IconKind::Close, lang.t("Закрыть", "Close"), 26.0, true, BtnStyle::Default).clicked() {
+                        action = Some(MediaUiAction::CloseTab(tab_idx));
+                    }
+                });
+            }
 
             // Breadcrumb bar
             ui.add_space(6.0);
@@ -1448,69 +1448,43 @@ fn show_transport_row(
         }
     };
 
-    ui.horizontal(|ui| {
-        ui.set_min_height(42.0);
-        ui.set_width(inner_w);
-
-        // Left: Mute + Volume slider
+    let draw_volume = |ui: &mut egui::Ui, tab: &mut MediaTab, slider_w: f32| {
         let vol_btn = loader_ui::icon_button(
             ui,
             IconKind::Volume,
             "",
             26.0,
             true,
-            if tab.muted {
-                BtnStyle::Danger
-            } else {
-                BtnStyle::Default
-            },
+            if tab.muted { BtnStyle::Danger } else { BtnStyle::Default },
         );
         if vol_btn.clicked() {
             tab.muted = !tab.muted;
             send(tab, MediaCommand::SetMute(tab.muted));
         }
-        let slider = ui.add(
-            egui::Slider::new(&mut tab.volume, 0.0..=1.0)
-                .show_value(false)
-                .trailing_fill(true),
-        );
-        if slider.changed() {
-            tab.muted = false;
-            send(tab, MediaCommand::SetMute(false));
-            send(tab, MediaCommand::SetVolume(tab.volume));
-        }
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = slider_w;
+            let slider = ui.add(
+                egui::Slider::new(&mut tab.volume, 0.0..=1.0)
+                    .show_value(false)
+                    .trailing_fill(true),
+            );
+            if slider.changed() {
+                tab.muted = false;
+                send(tab, MediaCommand::SetMute(false));
+                send(tab, MediaCommand::SetVolume(tab.volume));
+            }
+        });
+    };
 
-        // Center: Play / Pause & Seek -5s / +5s
-        let center_x = ui.max_rect().center().x;
-        let cur_x = ui.cursor().min.x;
-        let pad = (center_x - cur_x - 86.0).max(8.0);
-        ui.add_space(pad);
-
-        if ui
-            .add(theme::regular_button_sized("−5s", Vec2::new(34.0, 28.0)))
-            .clicked()
-        {
+    let draw_center = |ui: &mut egui::Ui, tab: &mut MediaTab| {
+        if ui.add(theme::regular_button_sized("−5s", Vec2::new(34.0, 28.0))).clicked() {
             send(tab, MediaCommand::Seek((pos_secs - 5.0).max(0.0)));
         }
-
-        // Glowing circular Play / Pause button matching Picture 2
         let (play_rect, play_resp) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
         let pp = ui.painter_at(play_rect);
         let c = play_rect.center();
-        pp.circle_filled(
-            c,
-            20.0,
-            Color32::from_rgba_unmultiplied(129, 140, 248, if play_resp.hovered() { 70 } else { 42 }),
-        );
-        pp.circle_filled(
-            c,
-            16.5,
-            if play_resp.hovered() {
-                Color32::from_rgb(165, 180, 252)
-            } else {
-                Color32::from_rgb(139, 156, 248)
-            },
-        );
+        pp.circle_filled(c, 20.0, Color32::from_rgba_unmultiplied(129, 140, 248, if play_resp.hovered() { 70 } else { 42 }));
+        pp.circle_filled(c, 16.5, if play_resp.hovered() { Color32::from_rgb(165, 180, 252) } else { Color32::from_rgb(139, 156, 248) });
         loader_ui::paint_icon(
             &pp,
             Rect::from_center_size(c, Vec2::splat(14.0)),
@@ -1520,32 +1494,15 @@ fn show_transport_row(
         if play_resp.clicked() {
             send(tab, MediaCommand::TogglePlay);
         }
-
-        if ui
-            .add(theme::regular_button_sized("+5s", Vec2::new(34.0, 28.0)))
-            .clicked()
-        {
+        if ui.add(theme::regular_button_sized("+5s", Vec2::new(34.0, 28.0))).clicked() {
             send(tab, MediaCommand::Seek((pos_secs + 5.0).min(dur_secs.max(0.0))));
         }
-
         if ui
             .add(
-                egui::Button::new(
-                    egui::RichText::new("↻")
-                        .size(13.0)
-                        .color(if tab.looping {
-                            Color32::WHITE
-                        } else {
-                            theme::TEXT_MUTED
-                        }),
-                )
-                .fill(if tab.looping {
-                    theme::ACCENT_BLUE
-                } else {
-                    theme::BG_SURFACE_ALT
-                })
-                .corner_radius(CornerRadius::same(7))
-                .min_size(Vec2::new(28.0, 28.0)),
+                egui::Button::new(egui::RichText::new("↻").size(13.0).color(if tab.looping { Color32::WHITE } else { theme::TEXT_MUTED }))
+                    .fill(if tab.looping { theme::ACCENT_BLUE } else { theme::BG_SURFACE_ALT })
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(28.0, 28.0)),
             )
             .on_hover_text("Loop")
             .clicked()
@@ -1553,27 +1510,58 @@ fn show_transport_row(
             tab.looping = !tab.looping;
             send(tab, MediaCommand::SetLoop(tab.looping));
         }
+    };
 
-        // Right: Speed cycle pill (1.0x -> 1.25x -> 1.5x -> 2.0x -> 0.75x)
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(theme::regular_button_sized(
-                    &format!("{:.2}x", tab.speed).replace(".00x", ".0x").replace(".50x", ".5x"),
-                    Vec2::new(48.0, 28.0),
-                ))
-                .clicked()
-            {
-                tab.speed = match tab.speed {
-                    s if (s - 1.0).abs() < 0.05 => 1.25,
-                    s if (s - 1.25).abs() < 0.05 => 1.5,
-                    s if (s - 1.5).abs() < 0.05 => 2.0,
-                    s if (s - 2.0).abs() < 0.05 => 0.75,
-                    _ => 1.0,
-                };
-                send(tab, MediaCommand::SetSpeed(tab.speed));
-            }
+    let draw_speed = |ui: &mut egui::Ui, tab: &mut MediaTab| {
+        if ui
+            .add(theme::regular_button_sized(
+                &format!("{:.2}x", tab.speed).replace(".00x", ".0x").replace(".50x", ".5x"),
+                Vec2::new(48.0, 28.0),
+            ))
+            .clicked()
+        {
+            tab.speed = match tab.speed {
+                s if (s - 1.0).abs() < 0.05 => 1.25,
+                s if (s - 1.25).abs() < 0.05 => 1.5,
+                s if (s - 1.5).abs() < 0.05 => 2.0,
+                s if (s - 2.0).abs() < 0.05 => 0.75,
+                _ => 1.0,
+            };
+            send(tab, MediaCommand::SetSpeed(tab.speed));
+        }
+    };
+
+    if inner_w >= 430.0 {
+        let slider_w = ((inner_w - 290.0) * 0.48).clamp(50.0, 108.0);
+        let left_slot_w = (36.0 + slider_w).max(86.0);
+        let right_slot_w = 56.0;
+        let center_w = 166.0;
+        let gap_left = ((inner_w - center_w) * 0.5 - left_slot_w).max(6.0);
+        ui.horizontal(|ui| {
+            ui.set_min_height(42.0);
+            ui.set_width(inner_w);
+            draw_volume(ui, tab, slider_w);
+            ui.add_space(gap_left);
+            draw_center(ui, tab);
+            let used = left_slot_w + gap_left + center_w;
+            let gap_right = (inner_w - used - right_slot_w).max(6.0);
+            ui.add_space(gap_right);
+            draw_speed(ui, tab);
         });
-    });
+    } else {
+        ui.vertical_centered(|ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(40.0);
+                draw_center(ui, tab);
+            });
+            ui.horizontal(|ui| {
+                ui.set_min_height(28.0);
+                draw_volume(ui, tab, 72.0);
+                ui.add_space(12.0);
+                draw_speed(ui, tab);
+            });
+        });
+    }
 }
 
 fn show_5col_metadata_card(ui: &mut egui::Ui, inner_w: f32, cols: [(&str, String); 5]) {

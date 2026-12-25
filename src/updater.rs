@@ -1,10 +1,12 @@
-use anyhow::{anyhow, bail, Result};
+#[cfg(windows)]
+use anyhow::anyhow;
+use anyhow::{bail, Result};
 use serde::Deserialize;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const GITHUB_REPO: &str = "thetimeuser/rct-rust";
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_VERSION: &str = "0.1.2fix";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallMode {
@@ -58,14 +60,29 @@ impl ReleaseInfo {
     }
 }
 
-pub fn parse_semver(s: &str) -> Option<(u32, u32, u32)> {
+pub fn parse_semver(s: &str) -> Option<(u32, u32, u32, u32)> {
     let clean = s.trim().trim_start_matches(['v', 'V']);
-    let core = clean.split('-').next()?;
+    let core = clean.split('+').next()?;
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u32>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
-    Some((major, minor, patch))
+    let patch_raw = parts.next().unwrap_or("0");
+    let digit_end = patch_raw
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(patch_raw.len());
+    let patch = patch_raw[..digit_end].parse::<u32>().ok()?;
+    let suffix = patch_raw[digit_end..].trim_start_matches(['-', '_', '+']);
+    let hotfix = if suffix.len() >= 3 && suffix[..3].eq_ignore_ascii_case("fix") {
+        let rest = &suffix[3..];
+        if rest.is_empty() {
+            1
+        } else {
+            rest.parse::<u32>().unwrap_or(1)
+        }
+    } else {
+        0
+    };
+    Some((major, minor, patch, hotfix))
 }
 
 pub fn is_newer(remote: &str, current: &str) -> bool {
@@ -583,10 +600,16 @@ mod tests {
 
     #[test]
     fn semver_comparison_works() {
-        assert_eq!(parse_semver("v0.1.2"), Some((0, 1, 2)));
-        assert_eq!(parse_semver("1.4.0-beta.1"), Some((1, 4, 0)));
+        assert_eq!(parse_semver("v0.1.2"), Some((0, 1, 2, 0)));
+        assert_eq!(parse_semver("v0.1.2fix"), Some((0, 1, 2, 1)));
+        assert_eq!(parse_semver("0.1.2fix2"), Some((0, 1, 2, 2)));
+        assert_eq!(parse_semver("1.4.0-beta.1"), Some((1, 4, 0, 0)));
         assert!(is_newer("v0.1.2", "0.1.1"));
+        assert!(is_newer("v0.1.2fix", "0.1.2"));
+        assert!(is_newer("0.1.2fix2", "0.1.2fix"));
+        assert!(is_newer("0.1.3", "0.1.2fix"));
         assert!(is_newer("0.2.0", "0.1.9"));
+        assert!(!is_newer("v0.1.2fix", "0.1.2fix"));
         assert!(!is_newer("v0.1.1", "0.1.1"));
         assert!(!is_newer("0.1.0", "0.1.1"));
     }
