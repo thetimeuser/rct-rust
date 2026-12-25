@@ -237,6 +237,16 @@ pub enum IconKind {
     Archive,
     Rename,
     Trash,
+    Search,
+    Play,
+    Pause,
+    Volume,
+    Info,
+    Tag,
+    Equalizer,
+    Back,
+    Close,
+    Update,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -260,9 +270,9 @@ pub fn icon_button(
     } else {
         ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE).size().x)
     };
-    let icon_space = 15.0;
-    let gap = if label.is_empty() { 0.0 } else { 5.0 };
-    let pad_x = 10.0;
+    let icon_space = 13.0;
+    let gap = if label.is_empty() { 0.0 } else { 4.0 };
+    let pad_x = 7.5;
     let total_w = (pad_x * 2.0 + icon_space + gap + text_w).ceil();
 
     let sense = if enabled { Sense::click() } else { Sense::hover() };
@@ -283,11 +293,11 @@ pub fn icon_button(
         }
         BtnStyle::Danger => {
             if !enabled {
-                (Color32::from_rgb(36, 22, 26), Color32::from_rgb(54, 30, 36), Color32::from_rgb(130, 95, 100))
+                (Color32::from_rgb(20, 26, 36), Color32::from_rgb(30, 38, 50), Color32::from_rgb(90, 102, 118))
             } else if resp.hovered() {
-                (Color32::from_rgb(104, 28, 36), theme::ACCENT_RED, Color32::from_rgb(255, 220, 220))
+                (Color32::from_rgb(92, 26, 34), theme::ACCENT_RED, Color32::from_rgb(255, 220, 220))
             } else {
-                (theme::ACCENT_RED_BG, Color32::from_rgb(140, 44, 52), Color32::from_rgb(252, 165, 165))
+                (theme::BG_SURFACE_ALT, theme::BORDER_SUBTLE, theme::TEXT_PRIMARY)
             }
         }
         BtnStyle::Default => {
@@ -481,6 +491,93 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Co
                 s,
                 egui::StrokeKind::Inside,
             );
+        }
+        IconKind::Search => {
+            let sc = Pos2::new(c.x - 1.2, c.y - 1.2);
+            painter.circle_stroke(sc, 3.6, s);
+            painter.line_segment([Pos2::new(sc.x + 2.6, sc.y + 2.6), Pos2::new(c.x + 5.0, c.y + 5.0)], s);
+        }
+        IconKind::Play => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 3.2, c.y - 4.5),
+                    Pos2::new(c.x + 4.5, c.y),
+                    Pos2::new(c.x - 3.2, c.y + 4.5),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        IconKind::Pause => {
+            painter.rect_filled(
+                Rect::from_center_size(Pos2::new(c.x - 2.4, c.y), Vec2::new(2.4, 8.6)),
+                CornerRadius::same(1),
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(Pos2::new(c.x + 2.4, c.y), Vec2::new(2.4, 8.6)),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        IconKind::Volume => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 4.5, c.y - 1.8),
+                    Pos2::new(c.x - 2.0, c.y - 1.8),
+                    Pos2::new(c.x + 0.8, c.y - 4.2),
+                    Pos2::new(c.x + 0.8, c.y + 4.2),
+                    Pos2::new(c.x - 2.0, c.y + 1.8),
+                    Pos2::new(c.x - 4.5, c.y + 1.8),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+            painter.line_segment([Pos2::new(c.x + 3.0, c.y - 2.2), Pos2::new(c.x + 3.0, c.y + 2.2)], s);
+            painter.line_segment([Pos2::new(c.x + 5.0, c.y - 3.8), Pos2::new(c.x + 5.0, c.y + 3.8)], Stroke::new(1.0, color));
+        }
+        IconKind::Info => {
+            painter.circle_stroke(c, 5.0, s);
+            painter.circle_filled(Pos2::new(c.x, c.y - 2.4), 0.9, color);
+            painter.line_segment([Pos2::new(c.x, c.y - 0.5), Pos2::new(c.x, c.y + 3.2)], s);
+        }
+        IconKind::Tag => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x - 4.5, c.y - 1.0),
+                    Pos2::new(c.x - 1.0, c.y - 4.5),
+                    Pos2::new(c.x + 4.2, c.y - 4.2),
+                    Pos2::new(c.x + 4.5, c.y + 1.0),
+                    Pos2::new(c.x + 1.0, c.y + 4.5),
+                ],
+                Color32::TRANSPARENT,
+                s,
+            ));
+            painter.circle_filled(Pos2::new(c.x + 1.8, c.y - 1.8), 1.0, color);
+        }
+        IconKind::Equalizer => {
+            for (dx, h) in [(-4.0, 4.0), (-1.3, 8.5), (1.3, 5.8), (4.0, 9.5)] {
+                painter.line_segment(
+                    [Pos2::new(c.x + dx, c.y + 4.5), Pos2::new(c.x + dx, c.y + 4.5 - h)],
+                    Stroke::new(1.5, color),
+                );
+            }
+        }
+        IconKind::Back => {
+            painter.line_segment([Pos2::new(c.x + 4.0, c.y), Pos2::new(c.x - 3.6, c.y)], s);
+            painter.line_segment([Pos2::new(c.x - 0.4, c.y - 3.5), Pos2::new(c.x - 3.9, c.y)], s);
+            painter.line_segment([Pos2::new(c.x - 0.4, c.y + 3.5), Pos2::new(c.x - 3.9, c.y)], s);
+        }
+        IconKind::Close => {
+            let d = 3.5;
+            painter.line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], s);
+            painter.line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], s);
+        }
+        IconKind::Update => {
+            painter.line_segment([Pos2::new(c.x, c.y - 4.5), Pos2::new(c.x, c.y + 2.0)], s);
+            painter.line_segment([Pos2::new(c.x - 3.2, c.y - 0.8), Pos2::new(c.x, c.y + 2.4)], s);
+            painter.line_segment([Pos2::new(c.x + 3.2, c.y - 0.8), Pos2::new(c.x, c.y + 2.4)], s);
+            painter.line_segment([Pos2::new(c.x - 4.5, c.y + 4.5), Pos2::new(c.x + 4.5, c.y + 4.5)], s);
         }
     }
 }

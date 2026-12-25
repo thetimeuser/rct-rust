@@ -1,17 +1,45 @@
 use crate::brand_icon;
 use crate::editor_ui::{self, EditorPaneState, RightPanelTab};
-use crate::loader_ui::{self, IconKind};
+use crate::i18n::Language;
+use crate::loader_ui::{self, BtnStyle, IconKind};
+use crate::media_ui::{self, MediaPreviewState, MediaUiAction};
 use crate::profiles::{parse_host_and_port, ProfileStore, ServerProfile};
 use crate::settings::AppSettings;
 use crate::sftp_ui::{self, format_size, SftpPaneState, SftpUiAction, TransferStatus};
 use crate::ssh::{ConnectionParams, PtyCommand, SessionEvent, SessionHandle, SftpCommand};
+use crate::temp_cache::TempCache;
 use crate::terminal_ui::{self, TerminalWidgetState};
 use crate::theme;
+use crate::updater::{self, InstallMode, ReleaseInfo};
 use crate::win_drag::{self, OutboundDragOutcome, OutboundDragRequest};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Instant;
 use uuid::Uuid;
+
+enum UpdateEvent {
+    UpToDate,
+    Available(ReleaseInfo),
+    CheckError(String),
+    DownloadProgress { done: u64, total: u64 },
+    DownloadReady { path: PathBuf },
+    DownloadError(String),
+}
+
+enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(ReleaseInfo),
+    Downloading {
+        release: ReleaseInfo,
+        done: u64,
+        total: u64,
+    },
+    Error(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveView {
@@ -38,6 +66,7 @@ struct ActiveSession {
     handle: SessionHandle,
     term_state: TerminalWidgetState,
     editor_state: EditorPaneState,
+    media_state: MediaPreviewState,
     sftp_state: SftpPaneState,
     latency_ms: Option<u32>,
     transfer_speed_bps: f64,
@@ -45,7 +74,7 @@ struct ActiveSession {
 }
 
 impl ActiveSession {
-    fn poll_events(&mut self) {
+    fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.handle.event_rx.try_recv() {
             match ev {
                 SessionEvent::Connected { home_dir } => {
@@ -140,6 +169,23 @@ impl ActiveSession {
                     self.editor_state.on_editor_error(err.clone());
                     self.sftp_state.last_error = Some(err);
                 }
+                SessionEvent::PreviewProgress {
+                    remote_path,
+                    done_bytes,
+                    total_bytes,
+                } => {
+                    self.media_state
+                        .on_progress(&remote_path, done_bytes, total_bytes);
+                }
+                SessionEvent::PreviewReady {
+                    remote_path,
+                    local_path,
+                } => {
+                    self.media_state.on_ready(&remote_path, local_path, ctx);
+                }
+                SessionEvent::PreviewError { remote_path, error } => {
+                    self.media_state.on_error(&remote_path, error);
+                }
                 SessionEvent::Disconnected(reason) => {
                     if matches!(
                         self.status,
@@ -207,6 +253,12 @@ pub struct RctApp {
     store_error: Option<String>,
     settings: AppSettings,
     show_settings_modal: bool,
+    temp_cache: TempCache,
+    install_mode: InstallMode,
+    update_state: UpdateUiState,
+    update_dismissed: bool,
+    update_rx: mpsc::Receiver<UpdateEvent>,
+    update_tx: mpsc::Sender<UpdateEvent>,
     sessions: Vec<ActiveSession>,
     active_view: ActiveView,
     profile_search: String,
@@ -248,12 +300,22 @@ impl RctApp {
             None
         };
 
-        Self {
+        let temp_cache = TempCache::new();
+        let install_mode = InstallMode::detect();
+        let (update_tx, update_rx) = mpsc::channel();
+
+        let mut app = Self {
             runtime,
             store,
             store_error,
             settings,
             show_settings_modal: false,
+            temp_cache,
+            install_mode,
+            update_state: UpdateUiState::Idle,
+            update_dismissed: false,
+            update_rx,
+            update_tx,
             sessions: Vec::new(),
             active_view: ActiveView::Profiles,
             profile_search: String::new(),
@@ -262,6 +324,125 @@ impl RctApp {
             banner_notice: None,
             pending_outbound_drag: None,
             inject_primary_release: false,
+        };
+
+        if app.settings.auto_check_updates {
+            app.start_update_check(cc.egui_ctx.clone());
+        }
+        app
+    }
+
+    fn start_update_check(&mut self, ctx: egui::Context) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+        ) {
+            return;
+        }
+        self.update_state = UpdateUiState::Checking;
+        self.update_dismissed = false;
+        let tx = self.update_tx.clone();
+        std::thread::spawn(move || {
+            match updater::fetch_latest_release() {
+                Ok(rel) => {
+                    if updater::is_newer(&rel.version, updater::CURRENT_VERSION) {
+                        let _ = tx.send(UpdateEvent::Available(rel));
+                    } else {
+                        let _ = tx.send(UpdateEvent::UpToDate);
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(UpdateEvent::CheckError(e.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_update_download(&mut self, release: ReleaseInfo, ctx: egui::Context) {
+        let Some((url, name)) = release.asset_for_mode(&self.install_mode) else {
+            self.update_state = UpdateUiState::Error("No compatible asset in release".to_owned());
+            return;
+        };
+        let url = url.to_owned();
+        let name = name.to_owned();
+        let sums_url = release.sha256sums_url.clone();
+        let dest = std::env::temp_dir().join(format!("rct_update_{}_{name}", std::process::id()));
+        self.update_state = UpdateUiState::Downloading {
+            release: release.clone(),
+            done: 0,
+            total: 0,
+        };
+        let tx = self.update_tx.clone();
+        std::thread::spawn(move || {
+            let res = updater::download_file_with_progress(&url, &dest, |done, total| {
+                let _ = tx.send(UpdateEvent::DownloadProgress { done, total });
+                ctx.request_repaint();
+            });
+            match res {
+                Ok(()) => {
+                    if let Some(ref su) = sums_url
+                        && let Err(e) = updater::verify_asset_sha256(su, &name, &dest)
+                    {
+                        let _ = std::fs::remove_file(&dest);
+                        let _ = tx.send(UpdateEvent::DownloadError(e.to_string()));
+                        ctx.request_repaint();
+                        return;
+                    }
+                    let _ = tx.send(UpdateEvent::DownloadReady {
+                        path: dest,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(UpdateEvent::DownloadError(e.to_string()));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_update_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.update_rx.try_recv() {
+            match ev {
+                UpdateEvent::UpToDate => {
+                    self.update_state = UpdateUiState::UpToDate;
+                }
+                UpdateEvent::Available(rel) => {
+                    self.update_state = UpdateUiState::Available(rel);
+                    self.update_dismissed = false;
+                }
+                UpdateEvent::CheckError(e) => {
+                    self.update_state = UpdateUiState::Error(e);
+                }
+                UpdateEvent::DownloadProgress { done, total } => {
+                    if let UpdateUiState::Downloading {
+                        done: d,
+                        total: t,
+                        ..
+                    } = &mut self.update_state
+                    {
+                        *d = done;
+                        *t = total;
+                    }
+                }
+                UpdateEvent::DownloadReady { path, .. } => {
+                    // Release all open media preview handles before relaunching
+                    for sess in &mut self.sessions {
+                        sess.media_state.release_all(&self.temp_cache);
+                    }
+                    match updater::apply_update_and_relaunch(&self.install_mode, &path) {
+                        Ok(()) => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(e) => {
+                            self.update_state = UpdateUiState::Error(e.to_string());
+                        }
+                    }
+                }
+                UpdateEvent::DownloadError(e) => {
+                    self.update_state = UpdateUiState::Error(e);
+                }
+            }
         }
     }
 
@@ -305,6 +486,7 @@ impl RctApp {
             handle,
             term_state: TerminalWidgetState::default(),
             editor_state: EditorPaneState::default(),
+            media_state: MediaPreviewState::default(),
             sftp_state: SftpPaneState::default(),
             latency_ms: None,
             transfer_speed_bps: 0.0,
@@ -327,6 +509,7 @@ impl RctApp {
 
     fn close_tab(&mut self, tab_id: Uuid) {
         if let Some(pos) = self.sessions.iter().position(|s| s.tab_id == tab_id) {
+            self.sessions[pos].media_state.release_all(&self.temp_cache);
             self.sessions[pos].disconnect();
             self.sessions.remove(pos);
             if self.active_view == ActiveView::Session(tab_id) {
@@ -936,9 +1119,10 @@ impl RctApp {
                 );
                 right_ui.spacing_mut().item_spacing.x = 8.0;
 
+                let lang = self.settings.language;
                 if right_ui
                     .add(theme::primary_button_sized(
-                        "+ Новый профиль",
+                        lang.t("+ Новый профиль", "+ New profile"),
                         Vec2::new(add_btn_w, 32.0),
                     ))
                     .clicked()
@@ -948,10 +1132,29 @@ impl RctApp {
 
                 let search_resp = right_ui.add(
                     egui::TextEdit::singleline(&mut self.profile_search)
-                        .hint_text("Поиск по имени, IP или логину...")
+                        .hint_text(lang.t(
+                            "Поиск по имени, IP или логину...",
+                            "Search name, IP or user...",
+                        ))
+                        .margin(egui::Margin {
+                            left: 26,
+                            right: 8,
+                            top: 6,
+                            bottom: 6,
+                        })
                         .min_size(Vec2::new(search_w, 32.0))
                         .desired_width(search_w)
                         .align(Align2::LEFT_CENTER),
+                );
+                let s_icon_rect = Rect::from_center_size(
+                    Pos2::new(search_resp.rect.min.x + 14.0, search_resp.rect.center().y),
+                    Vec2::splat(13.0),
+                );
+                loader_ui::paint_icon(
+                    &right_ui.painter_at(s_icon_rect),
+                    s_icon_rect,
+                    IconKind::Search,
+                    theme::TEXT_MUTED,
                 );
                 if search_resp.changed() && !self.profile_search.is_empty() {
                     self.active_view = ActiveView::Profiles;
@@ -1717,6 +1920,7 @@ impl RctApp {
                     SessionStatus::Connected => None,
                 };
 
+                let lang = self.settings.language;
                 if terminal_ui::show_terminal(
                     &mut left_ui,
                     egui::Id::unique(("term_pane", sess.tab_id)),
@@ -1729,11 +1933,12 @@ impl RctApp {
                     connected,
                     any_modal_open,
                     hint,
+                    lang,
                 ) {
                     open_settings_req = true;
                 }
 
-                // ── Right Pane: SFTP Files + Non-Blocking Code Editor Tabs ──
+                // ── Right Pane: SFTP Files + Non-Blocking Editor & Media Preview Tabs ──
                 let mut right_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .id_salt(("right_sftp_pane", tab_id))
@@ -1742,12 +1947,16 @@ impl RctApp {
                 );
                 right_ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
 
-                let has_editor_tabs = !sess.editor_state.tabs.is_empty();
+                let has_top_tabs =
+                    !sess.editor_state.tabs.is_empty() || !sess.media_state.tabs.is_empty();
                 editor_ui::show_right_panel_tabs(
                     &mut right_ui,
                     egui::Id::unique(("right_panel_tabs", sess.tab_id)),
                     &mut sess.editor_state,
+                    &mut sess.media_state,
+                    &self.temp_cache,
                     sess.sftp_state.entries.len(),
+                    lang,
                 );
 
                 match sess.editor_state.active_right_tab {
@@ -1759,8 +1968,9 @@ impl RctApp {
                             &sess.handle.sftp_tx,
                             &sess.handle.pty_tx,
                             connected,
-                            has_editor_tabs,
+                            has_top_tabs,
                             &settings_snapshot,
+                            lang,
                         );
                         for action in sftp_actions {
                             match action {
@@ -1789,6 +1999,20 @@ impl RctApp {
                                             .send(SftpCommand::ReadTextFile { remote_path });
                                     }
                                 }
+                                SftpUiAction::OpenMediaPreview(entry, kind) => {
+                                    let (idx, download_to) = sess
+                                        .media_state
+                                        .open_or_start_loading(&entry, kind, &self.temp_cache);
+                                    sess.editor_state.active_right_tab = RightPanelTab::Media(idx);
+                                    if let Some(local_path) = download_to {
+                                        let _ = sess.handle.sftp_tx.send(
+                                            SftpCommand::DownloadTempPreview {
+                                                remote_path: entry.full_path,
+                                                local_path,
+                                            },
+                                        );
+                                    }
+                                }
                                 SftpUiAction::StartOutboundDrag(req) => {
                                     self.pending_outbound_drag = Some((sess.tab_id, req));
                                 }
@@ -1805,6 +2029,53 @@ impl RctApp {
                             connected,
                             &settings_snapshot,
                         );
+                    }
+                    RightPanelTab::Media(m_idx) => {
+                        if let Some(act) = media_ui::show_media_pane(
+                            &mut right_ui,
+                            m_idx,
+                            &mut sess.media_state,
+                            sess.sftp_state.disk_free_bytes,
+                            &settings_snapshot,
+                            lang,
+                        ) {
+                            match act {
+                                MediaUiAction::BackToFiles => {
+                                    sess.editor_state.active_right_tab = RightPanelTab::Files;
+                                }
+                                MediaUiAction::Reload(remote_path, local_path) => {
+                                    if let Some(t) = sess.media_state.tabs.get_mut(m_idx) {
+                                        t.release_resources();
+                                        t.loading = true;
+                                        t.done_bytes = 0;
+                                        t.error = None;
+                                    }
+                                    let _ = sess.handle.sftp_tx.send(
+                                        SftpCommand::DownloadTempPreview {
+                                            remote_path,
+                                            local_path,
+                                        },
+                                    );
+                                }
+                                MediaUiAction::Download(remote_path, file_name) => {
+                                    sess.sftp_state.spawn_download_picker(
+                                        remote_path,
+                                        file_name,
+                                        ui.ctx().clone(),
+                                    );
+                                }
+                                MediaUiAction::CloseTab(ci) => {
+                                    sess.media_state.close_tab(ci, &self.temp_cache);
+                                    if sess.media_state.tabs.is_empty() {
+                                        sess.editor_state.active_right_tab = RightPanelTab::Files;
+                                    } else {
+                                        sess.editor_state.active_right_tab = RightPanelTab::Media(
+                                            ci.min(sess.media_state.tabs.len() - 1),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -1826,8 +2097,11 @@ impl RctApp {
             return;
         }
 
+        let lang = self.settings.language;
         let mut keep_open = true;
         let mut changed = false;
+        let mut trigger_check = false;
+        let mut trigger_download: Option<ReleaseInfo> = None;
 
         let modal = egui::Modal::new(egui::Id::unique("rct_settings_modal"))
             .backdrop_color(Color32::from_black_alpha(155))
@@ -1839,35 +2113,55 @@ impl RctApp {
                     .inner_margin(egui::Margin::same(22)),
             )
             .show(ui.ctx(), |ui| {
-                ui.set_width(380.0);
+                ui.set_width(420.0);
 
                 ui.heading(
-                    egui::RichText::new("Настройки интерфейса")
+                    egui::RichText::new(lang.t("Настройки приложения", "Application Settings"))
                         .size(18.5)
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 );
                 ui.add_space(12.0);
 
-                if ui
-                    .checkbox(
-                        &mut self.settings.blur_backdrop,
-                        egui::RichText::new("Размытие фона при загрузке (эффект блюра)")
+                // Language selector (Русский / English)
+                ui.horizontal(|ui| {
+                    ui.set_min_height(30.0);
+                    ui.label(
+                        egui::RichText::new(lang.t("Язык интерфейса:", "Interface language:"))
                             .size(13.0)
                             .color(theme::TEXT_PRIMARY),
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for opt in [Language::En, Language::Ru] {
+                            let active = self.settings.language == opt;
+                            let btn = if active {
+                                theme::primary_button_sized(opt.display_name(), Vec2::new(88.0, 28.0))
+                            } else {
+                                theme::regular_button_sized(opt.display_name(), Vec2::new(88.0, 28.0))
+                            };
+                            if ui.add(btn).clicked() && !active {
+                                self.settings.language = opt;
+                                changed = true;
+                            }
+                        }
+                    });
+                });
 
-                ui.add_space(12.0);
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                // Console Font Size
                 ui.horizontal(|ui| {
                     ui.set_min_height(28.0);
                     ui.label(
-                        egui::RichText::new("Размер шрифта SSH-консоли:")
-                            .size(12.5)
-                            .color(theme::TEXT_PRIMARY),
+                        egui::RichText::new(lang.t(
+                            "Размер шрифта SSH-консоли:",
+                            "SSH console font size:",
+                        ))
+                        .size(12.5)
+                        .color(theme::TEXT_PRIMARY),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -1899,11 +2193,144 @@ impl RctApp {
                     });
                 });
 
+                ui.add_space(8.0);
+                if ui
+                    .checkbox(
+                        &mut self.settings.blur_backdrop,
+                        egui::RichText::new(lang.t(
+                            "Размытие фона при загрузке (эффект блюра)",
+                            "Blur backdrop while loading",
+                        ))
+                        .size(12.5)
+                        .color(theme::TEXT_PRIMARY),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                // Updates Section
+                let mode_badge = if self.install_mode.is_installed() {
+                    lang.t("Установленная (stable)", "Installed (stable)")
+                } else {
+                    "Portable"
+                };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}: v{}  •  {mode_badge}",
+                            lang.t("Версия", "Version"),
+                            updater::CURRENT_VERSION
+                        ))
+                        .monospace()
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                    );
+                });
+                ui.add_space(6.0);
+                if ui
+                    .checkbox(
+                        &mut self.settings.auto_check_updates,
+                        egui::RichText::new(lang.t(
+                            "Автоматически проверять обновления при запуске",
+                            "Automatically check for updates on startup",
+                        ))
+                        .size(12.5)
+                        .color(theme::TEXT_PRIMARY),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    let is_busy = matches!(
+                        self.update_state,
+                        UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+                    );
+                    if loader_ui::icon_button(
+                        ui,
+                        IconKind::Update,
+                        lang.t("Проверить обновления", "Check for updates"),
+                        28.0,
+                        !is_busy,
+                        BtnStyle::Default,
+                    )
+                    .clicked()
+                    {
+                        trigger_check = true;
+                    }
+
+                    match &self.update_state {
+                        UpdateUiState::Idle => {}
+                        UpdateUiState::Checking => {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new(lang.t("Проверка...", "Checking..."))
+                                    .size(12.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
+                        UpdateUiState::UpToDate => {
+                            ui.label(
+                                egui::RichText::new(lang.t("Последняя версия", "Up to date"))
+                                    .size(12.0)
+                                    .color(theme::ACCENT_EMERALD),
+                            );
+                        }
+                        UpdateUiState::Available(rel) => {
+                            if ui
+                                .add(theme::primary_button_sized(
+                                    &format!(
+                                        "{} v{}",
+                                        lang.t("Обновить до", "Update to"),
+                                        rel.version
+                                    ),
+                                    Vec2::new(130.0, 28.0),
+                                ))
+                                .clicked()
+                            {
+                                trigger_download = Some(rel.clone());
+                            }
+                        }
+                        UpdateUiState::Downloading { done, total, .. } => {
+                            let pct = if *total > 0 {
+                                format!("{}%", ((*done as f64 / *total as f64) * 100.0).round() as u32)
+                            } else {
+                                format_size(*done)
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} {pct}",
+                                    lang.t("Загрузка:", "Downloading:")
+                                ))
+                                .size(12.0)
+                                .color(theme::ACCENT_BLUE_HOVER),
+                            );
+                        }
+                        UpdateUiState::Error(e) => {
+                            ui.label(
+                                egui::RichText::new(e)
+                                    .size(11.0)
+                                    .color(theme::ACCENT_RED),
+                            );
+                        }
+                    }
+                });
+
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add(theme::primary_button_sized("Готово", Vec2::new(100.0, 30.0)))
+                            .add(theme::primary_button_sized(
+                                lang.t("Готово", "Done"),
+                                Vec2::new(100.0, 30.0),
+                            ))
                             .clicked()
                         {
                             keep_open = false;
@@ -1915,8 +2342,139 @@ impl RctApp {
         if changed {
             self.save_settings();
         }
+        if trigger_check {
+            self.start_update_check(ui.ctx().clone());
+        }
+        if let Some(rel) = trigger_download {
+            self.start_update_download(rel, ui.ctx().clone());
+        }
         if !keep_open || modal.should_close() {
             self.show_settings_modal = false;
+        }
+    }
+
+    fn show_update_toast(&mut self, ctx: &egui::Context) {
+        if self.update_dismissed {
+            return;
+        }
+        let lang = self.settings.language;
+        let show = matches!(
+            self.update_state,
+            UpdateUiState::Available(_) | UpdateUiState::Downloading { .. }
+        );
+        if !show {
+            return;
+        }
+
+        let mut start_dl: Option<ReleaseInfo> = None;
+        let mut dismiss = false;
+
+        egui::Area::new(egui::Id::unique("rct_update_toast"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -44.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::BG_SURFACE)
+                    .stroke(Stroke::new(1.2, theme::ACCENT_BLUE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(310.0);
+                        match &self.update_state {
+                            UpdateUiState::Available(rel) => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} v{}",
+                                            lang.t("Доступно обновление", "Update available"),
+                                            rel.version
+                                        ))
+                                        .strong()
+                                        .size(13.5)
+                                        .color(Color32::WHITE),
+                                    );
+                                });
+                                let mode_note = if self.install_mode.is_installed() {
+                                    lang.t(
+                                        "Обновятся только изменённые файлы",
+                                        "Only changed files will be updated",
+                                    )
+                                } else {
+                                    lang.t(
+                                        "Portable .exe заменится бесшовно",
+                                        "Portable .exe will replace itself seamlessly",
+                                    )
+                                };
+                                ui.label(
+                                    egui::RichText::new(mode_note)
+                                        .size(11.5)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(theme::primary_button_sized(
+                                            lang.t("Обновить сейчас", "Update now"),
+                                            Vec2::new(132.0, 28.0),
+                                        ))
+                                        .clicked()
+                                    {
+                                        start_dl = Some(rel.clone());
+                                    }
+                                    if ui
+                                        .add(theme::regular_button_sized(
+                                            lang.t("Позже", "Later"),
+                                            Vec2::new(72.0, 28.0),
+                                        ))
+                                        .clicked()
+                                    {
+                                        dismiss = true;
+                                    }
+                                });
+                            }
+                            UpdateUiState::Downloading {
+                                release,
+                                done,
+                                total,
+                            } => {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} v{}...",
+                                        lang.t("Загрузка обновления", "Downloading update"),
+                                        release.version
+                                    ))
+                                    .strong()
+                                    .size(13.0)
+                                    .color(Color32::WHITE),
+                                );
+                                ui.add_space(6.0);
+                                let frac = if *total > 0 {
+                                    (*done as f32 / *total as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let txt = if *total > 0 {
+                                    format!("{} / {}", format_size(*done), format_size(*total))
+                                } else {
+                                    format_size(*done)
+                                };
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_width(282.0)
+                                        .text(txt)
+                                        .animate(true),
+                                );
+                            }
+                            _ => {}
+                        }
+                    });
+            });
+
+        if dismiss {
+            self.update_dismissed = true;
+        }
+        if let Some(rel) = start_dl {
+            self.start_update_download(rel, ctx.clone());
         }
     }
 
@@ -2258,8 +2816,9 @@ impl eframe::App for RctApp {
         Self::handle_frameless_resize(&ctx);
 
         for sess in &mut self.sessions {
-            sess.poll_events();
+            sess.poll_events(&ctx);
         }
+        self.poll_update_events(&ctx);
 
         self.show_top_bar(ui);
         self.show_bottom_status_bar(ui);
@@ -2272,6 +2831,7 @@ impl eframe::App for RctApp {
         self.show_profile_form_modal(ui);
         self.show_delete_profile_modal(ui);
         self.show_settings_modal_ui(ui);
+        self.show_update_toast(&ctx);
 
         // Crisp 1px outer frame border around the frameless window when not maximized
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -2292,7 +2852,8 @@ impl eframe::App for RctApp {
 
 impl Drop for RctApp {
     fn drop(&mut self) {
-        for sess in &self.sessions {
+        for sess in &mut self.sessions {
+            sess.media_state.release_all(&self.temp_cache);
             sess.disconnect();
         }
     }

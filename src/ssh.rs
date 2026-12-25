@@ -114,6 +114,10 @@ pub enum SftpCommand {
         remote_path: String,
         bytes: Vec<u8>,
     },
+    DownloadTempPreview {
+        remote_path: String,
+        local_path: PathBuf,
+    },
 }
 
 #[derive(Debug)]
@@ -141,6 +145,19 @@ pub enum SessionEvent {
         remote_path: String,
     },
     EditorError(String),
+    PreviewProgress {
+        remote_path: String,
+        done_bytes: u64,
+        total_bytes: u64,
+    },
+    PreviewReady {
+        remote_path: String,
+        local_path: PathBuf,
+    },
+    PreviewError {
+        remote_path: String,
+        error: String,
+    },
     Disconnected(String),
 }
 
@@ -622,6 +639,74 @@ async fn run_session(
                                 let _ = tx_bg.send(SessionEvent::EditorError(format!(
                                     "Ошибка сохранения {remote_path}: {e}"
                                 )));
+                            }
+                        }
+                        ctx_bg.request_repaint();
+                    });
+                }
+                SftpCommand::DownloadTempPreview {
+                    remote_path,
+                    local_path,
+                } => {
+                    let sftp_bg = Arc::clone(&sftp);
+                    let tx_bg = event_tx.clone();
+                    let ctx_bg = egui_ctx.clone();
+                    tokio::spawn(async move {
+                        const MAX_PREVIEW_BYTES: u64 = 256 * 1024 * 1024;
+                        let res = async {
+                            if let Some(parent) = local_path.parent() {
+                                tokio::fs::create_dir_all(parent).await?;
+                            }
+                            let total_bytes = sftp_bg
+                                .metadata(&remote_path)
+                                .await
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            if total_bytes > MAX_PREVIEW_BYTES {
+                                anyhow::bail!("Файл слишком большой для предпросмотра (>256 МБ)");
+                            }
+                            let mut remote = sftp_bg.open(&remote_path).await?;
+                            let mut local = tokio::fs::File::create(&local_path).await?;
+                            let mut buf = vec![0u8; CHUNK_SIZE];
+                            let mut done_bytes = 0u64;
+                            let mut last_emit = std::time::Instant::now();
+                            loop {
+                                let n = remote.read(&mut buf).await?;
+                                if n == 0 {
+                                    break;
+                                }
+                                done_bytes += n as u64;
+                                if done_bytes > MAX_PREVIEW_BYTES {
+                                    anyhow::bail!("Превышен лимит предпросмотра (256 МБ)");
+                                }
+                                tokio::io::AsyncWriteExt::write_all(&mut local, &buf[..n]).await?;
+                                if last_emit.elapsed().as_millis() >= 60 || done_bytes == total_bytes {
+                                    last_emit = std::time::Instant::now();
+                                    let _ = tx_bg.send(SessionEvent::PreviewProgress {
+                                        remote_path: remote_path.clone(),
+                                        done_bytes,
+                                        total_bytes,
+                                    });
+                                    ctx_bg.request_repaint();
+                                }
+                            }
+                            tokio::io::AsyncWriteExt::flush(&mut local).await?;
+                            Ok::<(), anyhow::Error>(())
+                        }
+                        .await;
+                        match res {
+                            Ok(()) => {
+                                let _ = tx_bg.send(SessionEvent::PreviewReady {
+                                    remote_path,
+                                    local_path,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = std::fs::remove_file(&local_path);
+                                let _ = tx_bg.send(SessionEvent::PreviewError {
+                                    remote_path,
+                                    error: e.to_string(),
+                                });
                             }
                         }
                         ctx_bg.request_repaint();

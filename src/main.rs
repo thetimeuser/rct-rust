@@ -5,18 +5,27 @@ mod archive;
 mod brand_icon;
 mod crypto;
 mod editor_ui;
+mod i18n;
 mod loader_ui;
+mod media_engine;
+mod media_meta;
+mod media_ui;
 mod profiles;
 mod settings;
 mod sftp_ui;
 mod ssh;
+mod temp_cache;
 mod terminal_ui;
 mod theme;
+mod updater;
 mod win_drag;
 
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    // Wipe any temporary media preview files left by a previous crash / forced exit.
+    temp_cache::cleanup_stale_sessions();
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("RCT — SSH & SFTP Client")
         .with_decorations(false)

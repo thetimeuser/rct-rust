@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and upload (e.g. v0.1.0)"
+        description: "Release tag to build and upload (e.g. v0.1.2)"
         required: true
-        default: "v0.1.0"
+        default: "v0.1.2"
         type: string
 
 permissions:
@@ -33,32 +33,75 @@ jobs:
           cargo --version
 
       - name: Run tests
-        run: cargo test --locked
+        run: cargo test --locked --all-targets
 
-      - name: Build release binary
-        run: cargo build --release --locked
+      - name: Build portable binary (rct_rust)
+        run: cargo build --release --locked --bin rct_rust
+
+      - name: Compress payload and build Windows installer (rct_installer)
+        run: |
+          $exePath = (Resolve-Path "target\release\rct_rust.exe").Path
+          $gzPath = Join-Path (Resolve-Path "target\release").Path "rct_payload.exe.gz"
+          $inStream = [System.IO.File]::OpenRead($exePath)
+          $outStream = [System.IO.File]::Create($gzPath)
+          $gzStream = New-Object System.IO.Compression.GZipStream($outStream, [System.IO.Compression.CompressionLevel]::Optimal)
+          $inStream.CopyTo($gzStream)
+          $gzStream.Dispose()
+          $outStream.Dispose()
+          $inStream.Dispose()
+
+          $exeSha = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLower()
+          $exeSize = (Get-Item $exePath).Length
+          $env:RCT_INSTALLER_PAYLOAD = $gzPath
+          $env:RCT_INSTALLER_EXE_SHA256 = $exeSha
+          $env:RCT_INSTALLER_EXE_SIZE = "$exeSize"
+          Write-Host "Payload ready: size=$exeSize sha256=$exeSha"
+          cargo build --release --locked --bin rct_installer
 
       - name: Prepare release artifacts
         id: pkg
         run: |
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
-          $assetName = "rct_rust-$tag-windows-x86_64.exe"
-          Copy-Item -Path "target\release\rct_rust.exe" -Destination $assetName -Force
-          $hash = (Get-FileHash -Path $assetName -Algorithm SHA256).Hash.ToLower()
-          "$hash  $assetName" | Out-File -FilePath "SHA256SUMS.txt" -Encoding ascii -NoNewline
+          $ver = $tag.TrimStart('v', 'V')
+          $portableName = "rct_${ver}_portable.exe"
+          $stableName = "rct_${ver}_stable.exe"
+
+          Copy-Item -Path "target\release\rct_rust.exe" -Destination $portableName -Force
+          Copy-Item -Path "target\release\rct_installer.exe" -Destination $stableName -Force
+
+          $pHash = (Get-FileHash -Path $portableName -Algorithm SHA256).Hash.ToLower()
+          $sHash = (Get-FileHash -Path $stableName -Algorithm SHA256).Hash.ToLower()
+          @("$pHash  $portableName", "$sHash  $stableName") | Out-File -FilePath "SHA256SUMS.txt" -Encoding ascii
+
+          # Extract matching version section from CHANGELOG.md if present
+          $notesPath = "release_notes.md"
+          if (Test-Path "CHANGELOG.md") {
+            $cl = Get-Content -Raw -Path "CHANGELOG.md" -Encoding UTF8
+            $pattern = "(?ms)^## \[" + [regex]::Escape($ver) + "\].*?(?=^## \[|\z)"
+            if ($cl -match $pattern) {
+              $Matches[0].Trim() | Out-File -FilePath $notesPath -Encoding utf8
+            } else {
+              "RCT $tag" | Out-File -FilePath $notesPath -Encoding utf8
+            }
+          } else {
+            "RCT $tag" | Out-File -FilePath $notesPath -Encoding utf8
+          }
+
           "tag=$tag" >> $env:GITHUB_OUTPUT
-          "asset=$assetName" >> $env:GITHUB_OUTPUT
-          Write-Host "Prepared $assetName (sha256: $hash)"
+          "portable=$portableName" >> $env:GITHUB_OUTPUT
+          "stable=$stableName" >> $env:GITHUB_OUTPUT
+          Write-Host "Prepared $portableName ($pHash) and $stableName ($sHash)"
 
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ steps.pkg.outputs.tag }}"
-          $asset = "${{ steps.pkg.outputs.asset }}"
+          $portable = "${{ steps.pkg.outputs.portable }}"
+          $stable = "${{ steps.pkg.outputs.stable }}"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $asset "SHA256SUMS.txt" --clobber
+            gh release upload $tag $portable $stable "SHA256SUMS.txt" --clobber
           } else {
-            gh release create $tag $asset "SHA256SUMS.txt" --title "RCT $tag" --generate-notes
+            gh release create $tag $portable $stable "SHA256SUMS.txt" --title "RCT $tag" --notes-file "release_notes.md"
           }

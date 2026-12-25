@@ -17,6 +17,7 @@ pub const MAX_AUTO_EDIT_BYTES: u64 = 4 * 1024 * 1024;
 pub enum RightPanelTab {
     Files,
     Editor(usize),
+    Media(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -388,7 +389,7 @@ impl EditorPaneState {
         if idx < self.tabs.len() {
             self.tabs.remove(idx);
             match self.active_right_tab {
-                RightPanelTab::Files => {}
+                RightPanelTab::Files | RightPanelTab::Media(_) => {}
                 RightPanelTab::Editor(cur) => {
                     if self.tabs.is_empty() {
                         self.active_right_tab = RightPanelTab::Files;
@@ -403,19 +404,23 @@ impl EditorPaneState {
     }
 }
 
-/// Top tab strip shared inside the right SFTP panel: `[ SFTP Файлы (N) ]  [ file.py ● × ] ...`
+/// Top tab strip shared inside the right SFTP panel: `[ SFTP Файлы (N) ]  [ file.py ● × ]  [ test.mp3 × ] ...`
 pub fn show_right_panel_tabs(
     ui: &mut egui::Ui,
     id_salt: egui::Id,
     state: &mut EditorPaneState,
+    media_state: &mut crate::media_ui::MediaPreviewState,
+    temp_cache: &crate::temp_cache::TempCache,
     sftp_count: usize,
+    lang: crate::i18n::Language,
 ) {
-    if state.tabs.is_empty() {
+    if state.tabs.is_empty() && media_state.tabs.is_empty() {
         return;
     }
 
     let pane_w = ui.max_rect().width().max(240.0);
     let mut close_req: Option<usize> = None;
+    let mut close_media_req: Option<usize> = None;
 
     egui::Frame::new()
         .fill(theme::BG_TITLEBAR)
@@ -441,7 +446,7 @@ pub fn show_right_panel_tabs(
 
                         // Tab 0: SFTP Files
                         let files_active = state.active_right_tab == RightPanelTab::Files;
-                        let files_label = format!("SFTP Файлы ({sftp_count})");
+                        let files_label = format!("{}  {sftp_count}", lang.t("SFTP Файлы", "SFTP Files"));
                         let font = FontId::proportional(12.0);
                         let fw = ui.fonts_mut(|f| {
                             f.layout_no_wrap(files_label.clone(), font.clone(), Color32::WHITE)
@@ -599,12 +604,131 @@ pub fn show_right_panel_tabs(
                                 state.active_right_tab = RightPanelTab::Editor(idx);
                             }
                         }
+
+                        // Open Media Preview Tabs (Audio / Video / Image) matching Picture 2
+                        for (midx, mtab) in media_state.tabs.iter().enumerate() {
+                            let is_active = state.active_right_tab == RightPanelTab::Media(midx);
+                            let dot = match mtab.kind {
+                                crate::media_meta::MediaKind::Audio => theme::ACCENT_PURPLE,
+                                crate::media_meta::MediaKind::Video => Color32::from_rgb(56, 189, 248),
+                                crate::media_meta::MediaKind::Image => theme::ACCENT_EMERALD,
+                            };
+                            let suffix = if mtab.loading { " ..." } else { "" };
+                            let label = format!("{}{suffix}", mtab.name);
+                            let text_w = ui.fonts_mut(|f| {
+                                f.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE)
+                                    .size()
+                                    .x
+                            });
+                            let tw = (text_w + 46.0).clamp(92.0, 205.0);
+                            let (trect, tresp) =
+                                ui.allocate_exact_size(Vec2::new(tw, 26.0), Sense::click());
+                            let xrect = egui::Rect::from_center_size(
+                                egui::pos2(trect.max.x - 13.0, trect.center().y),
+                                Vec2::new(16.0, 16.0),
+                            );
+                            let xresp = ui.interact(
+                                xrect,
+                                id_salt.with(("right_media_tab_x", midx)),
+                                Sense::click(),
+                            );
+                            let tp = ui.painter_at(trect);
+                            tp.rect_filled(
+                                trect,
+                                CornerRadius::same(7),
+                                if is_active {
+                                    theme::BG_SURFACE_ALT
+                                } else if tresp.hovered() {
+                                    Color32::from_rgb(22, 30, 42)
+                                } else {
+                                    Color32::TRANSPARENT
+                                },
+                            );
+                            tp.rect_stroke(
+                                trect,
+                                CornerRadius::same(7),
+                                Stroke::new(
+                                    1.0,
+                                    if is_active {
+                                        Color32::from_rgb(99, 102, 241)
+                                    } else {
+                                        theme::BORDER_SUBTLE
+                                    },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            tp.circle_filled(
+                                egui::pos2(trect.min.x + 11.0, trect.center().y),
+                                3.5,
+                                dot,
+                            );
+                            let clip = egui::Rect::from_min_max(
+                                egui::pos2(trect.min.x + 20.0, trect.min.y),
+                                egui::pos2(xrect.min.x - 2.0, trect.max.y),
+                            );
+                            tp.with_clip_rect(clip).text(
+                                egui::pos2(clip.min.x, trect.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                font.clone(),
+                                if is_active {
+                                    Color32::WHITE
+                                } else {
+                                    theme::TEXT_MUTED
+                                },
+                            );
+                            if xresp.hovered() {
+                                tp.rect_filled(
+                                    xrect,
+                                    CornerRadius::same(4),
+                                    Color32::from_rgba_unmultiplied(239, 68, 68, 60),
+                                );
+                            }
+                            let xc = xrect.center();
+                            let xcol = if xresp.hovered() {
+                                Color32::from_rgb(254, 202, 202)
+                            } else {
+                                theme::TEXT_MUTED
+                            };
+                            tp.line_segment(
+                                [
+                                    egui::pos2(xc.x - 3.0, xc.y - 3.0),
+                                    egui::pos2(xc.x + 3.0, xc.y + 3.0),
+                                ],
+                                Stroke::new(1.2, xcol),
+                            );
+                            tp.line_segment(
+                                [
+                                    egui::pos2(xc.x + 3.0, xc.y - 3.0),
+                                    egui::pos2(xc.x - 3.0, xc.y + 3.0),
+                                ],
+                                Stroke::new(1.2, xcol),
+                            );
+
+                            if xresp.clicked() || tresp.middle_clicked() {
+                                close_media_req = Some(midx);
+                            } else if tresp.clicked() {
+                                state.active_right_tab = RightPanelTab::Media(midx);
+                            }
+                        }
                     });
                 });
         });
 
     if let Some(idx) = close_req {
         state.request_close_tab(idx);
+    }
+    if let Some(midx) = close_media_req {
+        media_state.close_tab(midx, temp_cache);
+        if let RightPanelTab::Media(cur) = state.active_right_tab {
+            if media_state.tabs.is_empty() {
+                state.active_right_tab = RightPanelTab::Files;
+            } else if cur == midx {
+                state.active_right_tab = RightPanelTab::Media(midx.min(media_state.tabs.len() - 1));
+            } else if cur > midx {
+                state.active_right_tab = RightPanelTab::Media(cur - 1);
+            }
+        }
     }
 }
 

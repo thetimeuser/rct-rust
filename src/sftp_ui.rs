@@ -1,6 +1,8 @@
 use crate::archive::ArchiveFormat;
 use crate::editor_ui;
+use crate::i18n::Language;
 use crate::loader_ui::{self, BtnStyle, IconKind};
+use crate::media_meta::{self, MediaKind};
 use crate::settings::AppSettings;
 use crate::ssh::{
     join_remote_path, parent_remote_path, shell_quote_single, PtyCommand, RemoteEntry, SftpCommand,
@@ -21,6 +23,7 @@ use tokio::sync::mpsc::UnboundedSender;
 #[derive(Debug)]
 pub enum SftpUiAction {
     OpenInEditor(Vec<String>),
+    OpenMediaPreview(RemoteEntry, MediaKind),
     StartOutboundDrag(OutboundDragRequest),
 }
 
@@ -293,7 +296,7 @@ impl SftpPaneState {
         });
     }
 
-    fn spawn_download_picker(&self, remote_path: String, file_name: String, ctx: egui::Context) {
+    pub fn spawn_download_picker(&self, remote_path: String, file_name: String, ctx: egui::Context) {
         let tx = self.picker_tx.clone();
         std::thread::spawn(move || {
             if let Some(local_path) = rfd::FileDialog::new()
@@ -436,6 +439,7 @@ pub fn show_sftp_pane(
     connected: bool,
     has_top_tabs: bool,
     settings: &AppSettings,
+    lang: Language,
 ) -> Vec<SftpUiAction> {
     let mut actions = Vec::new();
     state.poll_pickers(sftp_tx);
@@ -477,7 +481,7 @@ pub fn show_sftp_pane(
                 paint_folder_icon(&ui.painter_at(fi_rect), fi_rect, theme::TEXT_MUTED);
 
                 ui.label(
-                    egui::RichText::new("SFTP Файлы")
+                    egui::RichText::new(lang.t("SFTP Файлы", "SFTP Files"))
                         .strong()
                         .size(13.5)
                         .color(theme::TEXT_PRIMARY),
@@ -1252,8 +1256,12 @@ pub fn show_sftp_pane(
                                 theme::ACCENT_BLUE_HOVER
                             };
                             paint_folder_icon(&p, icon_rect, icon_color);
-                        } else if is_audio_name(&entry.name) {
-                            paint_music_icon(&p, icon_rect, theme::ACCENT_PURPLE);
+                        } else if let Some(mk) = media_meta::classify_media_kind(&entry.name) {
+                            match mk {
+                                MediaKind::Audio => paint_music_icon(&p, icon_rect, theme::ACCENT_PURPLE),
+                                MediaKind::Video => paint_video_icon(&p, icon_rect, Color32::from_rgb(56, 189, 248)),
+                                MediaKind::Image => paint_image_icon(&p, icon_rect, theme::ACCENT_EMERALD),
+                            }
                         } else {
                             let is_exec = entry.permissions_str.contains('x');
                             let icon_color = if entry.is_symlink || is_archive_name(&entry.name) {
@@ -1387,6 +1395,8 @@ pub fn show_sftp_pane(
                         if rresp.double_clicked() && connected {
                             if entry.navigates_as_dir() {
                                 navigate_to = Some(entry.full_path.clone());
+                            } else if let Some(mk) = media_meta::classify_media_kind(&entry.name) {
+                                actions.push(SftpUiAction::OpenMediaPreview(entry.clone(), mk));
                             } else if editor_ui::is_likely_text_file(&entry.name, entry.size) {
                                 edit_req = Some(vec![entry.full_path.clone()]);
                             } else {
@@ -1508,7 +1518,13 @@ pub fn show_sftp_pane(
                                     ui.close();
                                 }
                             } else {
-                                if ui.button("Открыть в редакторе кода").clicked() {
+                                if let Some(mk) = media_meta::classify_media_kind(&entry.name)
+                                    && ui.button(lang.t("Предпросмотр (Аудио/Видео/Фото)", "Preview (Audio/Video/Image)")).clicked()
+                                {
+                                    actions.push(SftpUiAction::OpenMediaPreview(entry.clone(), mk));
+                                    ui.close();
+                                }
+                                if ui.button(lang.t("Открыть в редакторе кода", "Open in code editor")).clicked() {
                                     edit_req = Some(vec![entry.full_path.clone()]);
                                     ui.close();
                                 }
@@ -2042,15 +2058,6 @@ fn is_archive_name(name: &str) -> bool {
         || lower.ends_with(".zip")
 }
 
-fn is_audio_name(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    lower.ends_with(".mp3")
-        || lower.ends_with(".wav")
-        || lower.ends_with(".flac")
-        || lower.ends_with(".ogg")
-        || lower.ends_with(".m4a")
-}
-
 fn paint_folder_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let c = rect.center();
     let w = 14.0;
@@ -2108,6 +2115,37 @@ fn paint_music_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     painter.line_segment([Pos2::new(c.x - 1.0, c.y + 3.2), Pos2::new(c.x - 1.0, c.y - 4.0)], s);
     painter.line_segment([Pos2::new(c.x + 4.8, c.y + 2.0), Pos2::new(c.x + 4.8, c.y - 5.0)], s);
     painter.line_segment([Pos2::new(c.x - 1.0, c.y - 4.0), Pos2::new(c.x + 4.8, c.y - 5.0)], Stroke::new(1.8, color));
+}
+
+fn paint_video_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let frame = Rect::from_center_size(c, Vec2::new(13.0, 10.0));
+    painter.rect_stroke(frame, CornerRadius::same(2), Stroke::new(1.2, color), egui::StrokeKind::Inside);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(c.x - 1.8, c.y - 2.6),
+            Pos2::new(c.x + 2.8, c.y),
+            Pos2::new(c.x - 1.8, c.y + 2.6),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+fn paint_image_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let frame = Rect::from_center_size(c, Vec2::new(13.0, 10.5));
+    painter.rect_stroke(frame, CornerRadius::same(2), Stroke::new(1.2, color), egui::StrokeKind::Inside);
+    painter.circle_filled(Pos2::new(frame.min.x + 3.6, frame.min.y + 3.2), 1.3, color);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(frame.min.x + 1.5, frame.max.y - 1.5),
+            Pos2::new(frame.min.x + 5.0, frame.min.y + 5.0),
+            Pos2::new(frame.min.x + 8.0, frame.max.y - 1.5),
+        ],
+        color,
+        Stroke::NONE,
+    ));
 }
 
 pub fn split_breadcrumbs(path: &str) -> Vec<(String, String)> {

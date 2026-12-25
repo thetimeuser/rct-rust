@@ -204,6 +204,7 @@ pub fn show_terminal(
     connected: bool,
     modal_open: bool,
     status_hint: Option<&str>,
+    lang: crate::i18n::Language,
 ) -> bool {
     let font_id = FontId::monospace(font_size.clamp(10.0, 22.0));
     let mut settings_clicked = false;
@@ -240,7 +241,7 @@ pub fn show_terminal(
                                 .color(theme::TEXT_MUTED),
                         );
                         ui.label(
-                            egui::RichText::new("SSH Консоль")
+                            egui::RichText::new(lang.t("SSH Консоль", "SSH Console"))
                                 .strong()
                                 .size(13.5)
                                 .color(theme::TEXT_PRIMARY),
@@ -282,12 +283,12 @@ pub fn show_terminal(
                     if loader_ui::icon_button(
                         ui,
                         IconKind::Settings,
-                        "Настройки",
+                        lang.t("Настройки", "Settings"),
                         28.0,
                         true,
                         BtnStyle::Default,
                     )
-                    .on_hover_text("Настройки анимации загрузки, блюра и шрифта консоли")
+                    .on_hover_text(lang.t("Настройки приложения, язык, шрифт и обновления", "App settings, language, font & updates"))
                     .clicked()
                     {
                         settings_clicked = true;
@@ -295,12 +296,12 @@ pub fn show_terminal(
                     if loader_ui::icon_button(
                         ui,
                         IconKind::Clear,
-                        "Очистить",
+                        lang.t("Очистить", "Clear"),
                         28.0,
                         true,
                         BtnStyle::Default,
                     )
-                    .on_hover_text("Очистить экран терминала")
+                    .on_hover_text(lang.t("Очистить экран терминала", "Clear terminal screen"))
                     .clicked()
                     {
                         if let Ok(mut p) = parser.lock() {
@@ -312,12 +313,12 @@ pub fn show_terminal(
                     if loader_ui::icon_button(
                         ui,
                         IconKind::Copy,
-                        "Копировать",
+                        lang.t("Копировать", "Copy"),
                         28.0,
                         true,
                         BtnStyle::Default,
                     )
-                    .on_hover_text("Скопировать текст видимого экрана в буфер обмена (Ctrl+Shift+C)")
+                    .on_hover_text(lang.t("Скопировать текст видимого экрана (Ctrl+Shift+C)", "Copy visible screen (Ctrl+Shift+C)"))
                     .clicked()
                     {
                         let text = parser
@@ -330,12 +331,12 @@ pub fn show_terminal(
                     if loader_ui::icon_button(
                         ui,
                         IconKind::Paste,
-                        "Вставить",
+                        lang.t("Вставить", "Paste"),
                         28.0,
                         true,
                         BtnStyle::Default,
                     )
-                    .on_hover_text("Вставить текст из буфера обмена (Ctrl+V)")
+                    .on_hover_text(lang.t("Вставить текст из буфера обмена (Ctrl+V)", "Paste from clipboard (Ctrl+V)"))
                     .clicked()
                     {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
@@ -749,6 +750,7 @@ mod tests {
                     true,
                     false,
                     None,
+                    crate::i18n::Language::Ru,
                 );
             });
             out.drop_without_applying_deltas();
@@ -789,6 +791,7 @@ mod tests {
                 true,
                 false,
                 None,
+                crate::i18n::Language::Ru,
             );
         });
         out.drop_without_applying_deltas();

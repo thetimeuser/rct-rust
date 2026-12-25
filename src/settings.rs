@@ -1,4 +1,5 @@
 use crate::crypto::write_atomic;
+use crate::i18n::Language;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -9,6 +10,10 @@ pub struct AppSettings {
     pub blur_backdrop: bool,
     #[serde(default = "default_term_font")]
     pub terminal_font_size: f32,
+    #[serde(default)]
+    pub language: Language,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 fn default_true() -> bool {
@@ -24,6 +29,8 @@ impl Default for AppSettings {
         Self {
             blur_backdrop: true,
             terminal_font_size: 14.0,
+            language: Language::Ru,
+            auto_check_updates: true,
         }
     }
 }
@@ -54,11 +61,15 @@ mod tests {
         let s = AppSettings {
             blur_backdrop: false,
             terminal_font_size: 15.5,
+            language: Language::En,
+            auto_check_updates: false,
         };
         s.save_to_dir(&dir).unwrap();
         let loaded = AppSettings::load_from_dir(&dir);
         assert!(!loaded.blur_backdrop);
         assert!((loaded.terminal_font_size - 15.5).abs() < 0.01);
+        assert_eq!(loaded.language, Language::En);
+        assert!(!loaded.auto_check_updates);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
