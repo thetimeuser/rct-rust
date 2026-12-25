@@ -10,6 +10,10 @@ mod loader_ui;
 mod media_engine;
 mod media_meta;
 mod media_ui;
+mod mcp_config;
+mod mcp_server;
+mod mcp_ssh;
+mod mcp_ui;
 mod profiles;
 mod settings;
 mod sftp_ui;
@@ -23,6 +27,14 @@ mod win_drag;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    if std::env::args().any(|a| a == "--mcp") {
+        if let Err(e) = mcp_server::run_stdio_mode() {
+            eprintln!("rct_rust --mcp error: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     // Wipe any temporary media preview files left by a previous crash / forced exit.
     temp_cache::cleanup_stale_sessions();
 

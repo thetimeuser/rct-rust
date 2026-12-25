@@ -189,6 +189,24 @@ impl VaultCipher {
     }
 }
 
+pub fn generate_random_bytes() -> [u8; 32] {
+    let generated = Key::<Aes256Gcm>::generate();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(generated.as_slice());
+    out
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

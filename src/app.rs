@@ -2,6 +2,9 @@ use crate::brand_icon;
 use crate::editor_ui::{self, EditorPaneState, RightPanelTab};
 use crate::i18n::Language;
 use crate::loader_ui::{self, BtnStyle, IconKind};
+use crate::mcp_config::McpConfig;
+use crate::mcp_server::{McpRuntimeState, McpServerHandle};
+use crate::mcp_ui::{self, McpUiAction, McpUiState};
 use crate::media_ui::{self, MediaPreviewState, MediaUiAction};
 use crate::profiles::{parse_host_and_port, ProfileStore, ServerProfile};
 use crate::settings::AppSettings;
@@ -15,7 +18,7 @@ use crate::win_drag::{self, OutboundDragOutcome, OutboundDragRequest};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -44,6 +47,7 @@ enum UpdateUiState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveView {
     Profiles,
+    Mcp,
     Session(Uuid),
 }
 
@@ -269,6 +273,10 @@ pub struct RctApp {
     show_settings_modal: bool,
     temp_cache: TempCache,
     install_mode: InstallMode,
+    mcp_config: McpConfig,
+    mcp_state: Arc<McpRuntimeState>,
+    mcp_server: Option<McpServerHandle>,
+    mcp_ui_state: McpUiState,
     update_state: UpdateUiState,
     update_dismissed: bool,
     update_rx: mpsc::Receiver<UpdateEvent>,
@@ -276,6 +284,7 @@ pub struct RctApp {
     sessions: Vec<ActiveSession>,
     active_view: ActiveView,
     profile_search: String,
+    focus_profile_search: bool,
     profile_form: Option<ProfileFormState>,
     delete_profile_confirm: Option<(Uuid, String)>,
     banner_notice: Option<String>,
@@ -318,6 +327,23 @@ impl RctApp {
         let install_mode = InstallMode::detect();
         let (update_tx, update_rx) = mpsc::channel();
 
+        let data_dir = store
+            .data_dir()
+            .map(PathBuf::from)
+            .unwrap_or_else(ProfileStore::default_data_dir);
+        let mcp_config = McpConfig::load_from_dir(&data_dir);
+        let mcp_ui_state = McpUiState::new(mcp_config.port);
+        let mcp_state = Arc::new(McpRuntimeState::new(
+            data_dir,
+            mcp_config.clone(),
+            Some(cc.egui_ctx.clone()),
+        ));
+        let mcp_server = if mcp_config.enabled {
+            McpServerHandle::start(&runtime, Arc::clone(&mcp_state), mcp_config.port).ok()
+        } else {
+            None
+        };
+
         let mut app = Self {
             runtime,
             store,
@@ -326,6 +352,10 @@ impl RctApp {
             show_settings_modal: false,
             temp_cache,
             install_mode,
+            mcp_config,
+            mcp_state,
+            mcp_server,
+            mcp_ui_state,
             update_state: UpdateUiState::Idle,
             update_dismissed: false,
             update_rx,
@@ -333,6 +363,7 @@ impl RctApp {
             sessions: Vec::new(),
             active_view: ActiveView::Profiles,
             profile_search: String::new(),
+            focus_profile_search: false,
             profile_form: initial_form,
             delete_profile_confirm: None,
             banner_notice: None,
@@ -818,7 +849,7 @@ impl RctApp {
                 }
             });
 
-        // ── Tier 2: Session Tabs, Search & "+ Новый профиль" (54px) ──────────
+        // ── Tier 2: Session Tabs (full width for 5-6+ open servers) (54px) ────
         egui::Panel::top("session_tabbar")
             .exact_size(54.0)
             .show_separator_line(false)
@@ -829,14 +860,9 @@ impl RctApp {
                     .inner_margin(egui::Margin::symmetric(12, 7)),
             )
             .show(ui, |ui| {
+                let lang = self.settings.language;
                 let bar_rect = ui.max_rect();
                 let center_y = bar_rect.center().y;
-                let total_w = bar_rect.width().max(480.0);
-
-                // Fixed right controls: [Search 236px] [gap 8] [+ Новый профиль 134px]
-                let add_btn_w = 134.0;
-                let search_w = (total_w * 0.22).clamp(170.0, 250.0);
-                let right_group_w = search_w + 8.0 + add_btn_w;
 
                 // ── Left: [⊞ Профили] button ──
                 let prof_w = 98.0;
@@ -886,7 +912,7 @@ impl RctApp {
                     p.text(
                         Pos2::new(icon_rect.max.x + 7.0, center_y),
                         Align2::LEFT_CENTER,
-                        "Профили",
+                        lang.t("Профили", "Profiles"),
                         FontId::proportional(13.0),
                         if prof_active || prof_resp.hovered() {
                             Color32::WHITE
@@ -899,8 +925,95 @@ impl RctApp {
                     self.active_view = ActiveView::Profiles;
                 }
 
+                // ── [🔌 MCP] button with live indicator & agent count badge ──
+                let mcp_status = self.mcp_state.status_snapshot();
+                let mcp_w = if mcp_status.agents_count > 0 { 96.0 } else { 74.0 };
+                let mcp_rect = Rect::from_center_size(
+                    Pos2::new(prof_rect.max.x + 6.0 + mcp_w * 0.5, center_y),
+                    Vec2::new(mcp_w, prof_h),
+                );
+                let mcp_resp = ui.interact(
+                    mcp_rect,
+                    egui::Id::unique("tabbar_mcp_btn"),
+                    Sense::click(),
+                );
+                let mcp_active = self.active_view == ActiveView::Mcp;
+                {
+                    let p = ui.painter_at(mcp_rect);
+                    let fill = if mcp_active {
+                        theme::BG_SURFACE_ALT
+                    } else if mcp_resp.hovered() {
+                        Color32::from_rgb(24, 33, 49)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let stroke = if mcp_active {
+                        Stroke::new(1.0, theme::ACCENT_BLUE)
+                    } else if mcp_status.pending_approvals_count > 0 {
+                        Stroke::new(1.0, theme::ACCENT_AMBER)
+                    } else if mcp_resp.hovered() {
+                        Stroke::new(1.0, theme::BORDER_STRONG)
+                    } else {
+                        Stroke::NONE
+                    };
+                    if fill != Color32::TRANSPARENT {
+                        p.rect_filled(mcp_rect, CornerRadius::same(8), fill);
+                    }
+                    if stroke != Stroke::NONE {
+                        p.rect_stroke(mcp_rect, CornerRadius::same(8), stroke, egui::StrokeKind::Inside);
+                    }
+                    let icon_rect = Rect::from_center_size(
+                        Pos2::new(mcp_rect.min.x + 17.0, center_y),
+                        Vec2::splat(13.5),
+                    );
+                    let col = if mcp_status.pending_approvals_count > 0 {
+                        theme::ACCENT_AMBER
+                    } else if mcp_status.running {
+                        theme::ACCENT_EMERALD
+                    } else if mcp_active || mcp_resp.hovered() {
+                        Color32::WHITE
+                    } else {
+                        theme::TEXT_MUTED
+                    };
+                    loader_ui::paint_icon(&p, icon_rect, IconKind::Plug, col);
+                    p.text(
+                        Pos2::new(icon_rect.max.x + 6.0, center_y),
+                        Align2::LEFT_CENTER,
+                        "MCP",
+                        FontId::proportional(13.0),
+                        if mcp_active || mcp_resp.hovered() {
+                            Color32::WHITE
+                        } else {
+                            theme::TEXT_PRIMARY
+                        },
+                    );
+                    if mcp_status.agents_count > 0 {
+                        let badge_rect = Rect::from_center_size(
+                            Pos2::new(mcp_rect.max.x - 14.0, center_y),
+                            Vec2::new(18.0, 16.0),
+                        );
+                        p.rect_filled(badge_rect, CornerRadius::same(6), theme::ACCENT_EMERALD);
+                        p.text(
+                            badge_rect.center(),
+                            Align2::CENTER_CENTER,
+                            mcp_status.agents_count.to_string(),
+                            FontId::monospace(10.0),
+                            Color32::from_rgb(8, 24, 16),
+                        );
+                    } else if mcp_status.running {
+                        p.circle_filled(
+                            Pos2::new(mcp_rect.max.x - 10.0, center_y),
+                            3.0,
+                            theme::ACCENT_EMERALD,
+                        );
+                    }
+                }
+                if mcp_resp.clicked() {
+                    self.active_view = ActiveView::Mcp;
+                }
+
                 // Subtle vertical divider
-                let div_x = prof_rect.max.x + 10.0;
+                let div_x = mcp_rect.max.x + 10.0;
                 ui.painter().line_segment(
                     [Pos2::new(div_x, center_y - 12.0), Pos2::new(div_x, center_y + 12.0)],
                     Stroke::new(1.0, theme::BORDER_SUBTLE),
@@ -908,7 +1021,7 @@ impl RctApp {
 
                 // ── Middle: Two-line Session Tab Cards + [+] button ──
                 let tabs_start_x = div_x + 12.0;
-                let tabs_limit_x = (bar_rect.max.x - right_group_w - 14.0).max(tabs_start_x + 40.0);
+                let tabs_limit_x = (bar_rect.max.x - 6.0).max(tabs_start_x + 40.0);
                 let mut cursor_x = tabs_start_x;
                 let tab_h = 40.0;
                 let title_font = FontId::proportional(12.5);
@@ -1119,60 +1232,6 @@ impl RctApp {
                         self.active_view = ActiveView::Profiles;
                     }
                 }
-
-                // ── Right: Search box + Vivid Blue "+ Новый профиль" button ──
-                let right_rect = Rect::from_min_max(
-                    Pos2::new(bar_rect.max.x - right_group_w, bar_rect.min.y),
-                    bar_rect.max,
-                );
-                let mut right_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .id_salt("tabbar_right_controls")
-                        .max_rect(right_rect)
-                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
-                );
-                right_ui.spacing_mut().item_spacing.x = 8.0;
-
-                let lang = self.settings.language;
-                if right_ui
-                    .add(theme::primary_button_sized(
-                        lang.t("+ Новый профиль", "+ New profile"),
-                        Vec2::new(add_btn_w, 32.0),
-                    ))
-                    .clicked()
-                {
-                    self.profile_form = Some(ProfileFormState::new_empty());
-                }
-
-                let search_resp = right_ui.add(
-                    egui::TextEdit::singleline(&mut self.profile_search)
-                        .hint_text(lang.t(
-                            "Поиск по имени, IP или логину...",
-                            "Search name, IP or user...",
-                        ))
-                        .margin(egui::Margin {
-                            left: 26,
-                            right: 8,
-                            top: 6,
-                            bottom: 6,
-                        })
-                        .min_size(Vec2::new(search_w, 32.0))
-                        .desired_width(search_w)
-                        .align(Align2::LEFT_CENTER),
-                );
-                let s_icon_rect = Rect::from_center_size(
-                    Pos2::new(search_resp.rect.min.x + 14.0, search_resp.rect.center().y),
-                    Vec2::splat(13.0),
-                );
-                loader_ui::paint_icon(
-                    &right_ui.painter_at(s_icon_rect),
-                    s_icon_rect,
-                    IconKind::Search,
-                    theme::TEXT_MUTED,
-                );
-                if search_resp.changed() && !self.profile_search.is_empty() {
-                    self.active_view = ActiveView::Profiles;
-                }
             });
 
         if let Some(id) = close_req {
@@ -1181,31 +1240,35 @@ impl RctApp {
     }
 
     fn show_bottom_status_bar(&mut self, ui: &mut egui::Ui) {
-        let vault_path = self
-            .store
-            .data_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+        let lang = self.settings.language;
         let now_str = Local::now().format("%Y-%m-%d %H:%M").to_string();
 
-        let (conn_label, conn_color, speed_text) = match self.active_view {
+        let (conn_label, conn_color, ping_ms, speed_text) = match self.active_view {
             ActiveView::Session(tab_id) => {
                 if let Some(sess) = self.sessions.iter().find(|s| s.tab_id == tab_id) {
                     let (lbl, col) = match &sess.status {
                         SessionStatus::Connected => (
-                            format!("Подключено к {}", sess.endpoint),
+                            format!(
+                                "{} {}",
+                                lang.t("Подключено к", "Connected to"),
+                                sess.endpoint
+                            ),
                             theme::TEXT_MUTED,
                         ),
                         SessionStatus::Connecting => (
-                            format!("Подключение к {}...", sess.endpoint),
+                            format!(
+                                "{} {}...",
+                                lang.t("Подключение к", "Connecting to"),
+                                sess.endpoint
+                            ),
                             theme::ACCENT_AMBER,
                         ),
                         SessionStatus::Disconnected(_) => (
-                            format!("Отключено: {}", sess.endpoint),
+                            format!("{}: {}", lang.t("Отключено", "Disconnected"), sess.endpoint),
                             theme::ACCENT_AMBER,
                         ),
                         SessionStatus::Error(_) => (
-                            format!("Ошибка: {}", sess.endpoint),
+                            format!("{}: {}", lang.t("Ошибка", "Error"), sess.endpoint),
                             theme::ACCENT_RED,
                         ),
                     };
@@ -1216,18 +1279,47 @@ impl RctApp {
                     } else {
                         None
                     };
-                    (lbl, col, spd)
+                    let ping = if matches!(sess.status, SessionStatus::Connected) {
+                        sess.latency_ms
+                    } else {
+                        None
+                    };
+                    (lbl, col, ping, spd)
                 } else {
-                    ("Готово".to_owned(), theme::TEXT_MUTED, None)
+                    (lang.t("Готово", "Ready").to_owned(), theme::TEXT_MUTED, None, None)
                 }
+            }
+            ActiveView::Mcp => {
+                let st = self.mcp_state.status_snapshot();
+                let lbl = if st.running {
+                    format!(
+                        "MCP: 127.0.0.1:{}  •  {}: {}  •  {}: {}",
+                        st.bound_port,
+                        lang.t("Агентов", "Agents"),
+                        st.agents_count,
+                        lang.t("Запросов", "Requests"),
+                        st.total_requests
+                    )
+                } else {
+                    lang.t("MCP: остановлен", "MCP: stopped").to_owned()
+                };
+                let col = if st.running {
+                    theme::ACCENT_EMERALD
+                } else {
+                    theme::TEXT_MUTED
+                };
+                (lbl, col, None, None)
             }
             ActiveView::Profiles => (
                 format!(
-                    "Профилей: {}  •  Активных сессий: {}",
+                    "{}: {}  •  {}: {}",
+                    lang.t("Профилей", "Profiles"),
                     self.store.profiles().len(),
+                    lang.t("Сессий", "Sessions"),
                     self.sessions.len()
                 ),
                 theme::TEXT_MUTED,
+                None,
                 None,
             ),
         };
@@ -1275,7 +1367,7 @@ impl RctApp {
                     Vec2::new(step_w, pill_h - 2.0),
                 );
 
-                let font_label = "Шрифт";
+                let font_label = lang.t("Шрифт", "Font");
                 let label_galley = ui.painter().layout_no_wrap(
                     font_label.to_owned(),
                     FontId::proportional(11.0),
@@ -1436,12 +1528,27 @@ impl RctApp {
                 left_ui.spacing_mut().item_spacing.x = 8.0;
 
                 left_ui.label(egui::RichText::new(conn_label).size(11.0).color(conn_color));
-                left_ui.label(egui::RichText::new("•").size(11.0).color(theme::BORDER_STRONG));
-                left_ui.label(
-                    egui::RichText::new("AES-256-GCM + DPAPI")
-                        .size(11.0)
-                        .color(theme::TEXT_MUTED),
-                );
+
+                if let Some(ms) = ping_ms {
+                    left_ui.label(egui::RichText::new("•").size(11.0).color(theme::BORDER_STRONG));
+                    let ping_col = if ms < 80 {
+                        theme::ACCENT_EMERALD
+                    } else if ms < 200 {
+                        theme::ACCENT_AMBER
+                    } else {
+                        theme::ACCENT_RED
+                    };
+                    let ping_txt = match lang {
+                        Language::Ru => format!("Пинг: {ms} мс"),
+                        Language::En => format!("Ping: {ms} ms"),
+                    };
+                    left_ui.label(
+                        egui::RichText::new(ping_txt)
+                            .monospace()
+                            .size(11.0)
+                            .color(ping_col),
+                    );
+                }
 
                 if let Some(spd) = speed_text {
                     left_ui.label(egui::RichText::new("•").size(11.0).color(theme::BORDER_STRONG));
@@ -1451,19 +1558,25 @@ impl RctApp {
                         theme::ACCENT_BLUE_HOVER
                     };
                     left_ui.label(
-                        egui::RichText::new(format!("Скорость: {spd}"))
+                        egui::RichText::new(format!("{}: {spd}", lang.t("Скорость", "Speed")))
                             .size(11.0)
                             .color(spd_col),
                     );
                 }
 
-                if !vault_path.is_empty() {
+                let mcp_st = self.mcp_state.status_snapshot();
+                if mcp_st.running {
                     left_ui.label(egui::RichText::new("•").size(11.0).color(theme::BORDER_STRONG));
+                    let mcp_lbl = if mcp_st.agents_count > 0 {
+                        format!("MCP :{} ({})", mcp_st.bound_port, mcp_st.agents_count)
+                    } else {
+                        format!("MCP :{}", mcp_st.bound_port)
+                    };
                     left_ui.label(
-                        egui::RichText::new(&vault_path)
+                        egui::RichText::new(mcp_lbl)
                             .monospace()
                             .size(10.5)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::ACCENT_EMERALD),
                     );
                 }
 
@@ -1489,15 +1602,15 @@ impl RctApp {
                     .inner_margin(egui::Margin::same(22)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(32.0);
+                let lang = self.settings.language;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                     ui.heading(
-                        egui::RichText::new("Профили подключений")
+                        egui::RichText::new(lang.t("Профили подключений", "Connection Profiles"))
                             .size(20.0)
                             .strong()
                             .color(theme::TEXT_PRIMARY),
                     );
-                    ui.add_space(6.0);
                     egui::Frame::new()
                         .fill(theme::BG_SURFACE_ALT)
                         .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
@@ -1513,11 +1626,12 @@ impl RctApp {
                         });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         if loader_ui::icon_button(
                             ui,
                             IconKind::Settings,
-                            "Настройки",
-                            28.0,
+                            lang.t("Настройки", "Settings"),
+                            30.0,
                             true,
                             loader_ui::BtnStyle::Default,
                         )
@@ -1525,6 +1639,46 @@ impl RctApp {
                         {
                             self.show_settings_modal = true;
                         }
+                        if ui
+                            .add(theme::primary_button_sized(
+                                lang.t("+ Новый профиль", "+ New profile"),
+                                Vec2::new(136.0, 30.0),
+                            ))
+                            .clicked()
+                        {
+                            self.profile_form = Some(ProfileFormState::new_empty());
+                        }
+                        let search_w = (ui.available_width() - 24.0).clamp(160.0, 260.0);
+                        let search_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.profile_search)
+                                .hint_text(lang.t(
+                                    "Поиск... (Ctrl+K)",
+                                    "Search... (Ctrl+K)",
+                                ))
+                                .margin(egui::Margin {
+                                    left: 26,
+                                    right: 8,
+                                    top: 6,
+                                    bottom: 6,
+                                })
+                                .min_size(Vec2::new(search_w, 30.0))
+                                .desired_width(search_w)
+                                .align(Align2::LEFT_CENTER),
+                        );
+                        if self.focus_profile_search {
+                            search_resp.request_focus();
+                            self.focus_profile_search = false;
+                        }
+                        let s_icon_rect = Rect::from_center_size(
+                            Pos2::new(search_resp.rect.min.x + 14.0, search_resp.rect.center().y),
+                            Vec2::splat(13.0),
+                        );
+                        loader_ui::paint_icon(
+                            &ui.painter_at(s_icon_rect),
+                            s_icon_rect,
+                            IconKind::Search,
+                            theme::TEXT_MUTED,
+                        );
                     });
                 });
 
@@ -2345,6 +2499,36 @@ impl RctApp {
                     }
                 });
 
+                if let Some(dir) = self.store.data_dir() {
+                    let dir_str = dir.display().to_string();
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(lang.t("Хранилище данных (AES-256-GCM + DPAPI):", "Data directory (AES-256-GCM + DPAPI):"))
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dir_str.clone())
+                                .font(FontId::monospace(11.0))
+                                .desired_width((ui.available_width() - 90.0).max(160.0))
+                                .interactive(false),
+                        );
+                        if ui
+                            .add(theme::regular_button_sized(
+                                lang.t("Копировать", "Copy"),
+                                Vec2::new(82.0, 24.0),
+                            ))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(dir_str);
+                        }
+                    });
+                }
+
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2842,17 +3026,30 @@ impl eframe::App for RctApp {
         }
         self.poll_update_events(&ctx);
 
+        // Global Ctrl+K shortcut -> jump to Profiles and focus search
+        let any_modal = self.profile_form.is_some()
+            || self.delete_profile_confirm.is_some()
+            || self.show_settings_modal;
+        if !any_modal
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
+        {
+            self.active_view = ActiveView::Profiles;
+            self.focus_profile_search = true;
+        }
+
         self.show_top_bar(ui);
         self.show_bottom_status_bar(ui);
 
         match self.active_view {
             ActiveView::Profiles => self.show_profiles_view(ui),
+            ActiveView::Mcp => self.show_mcp_view(ui),
             ActiveView::Session(tab_id) => self.show_session_view(ui, tab_id),
         }
 
         self.show_profile_form_modal(ui);
         self.show_delete_profile_modal(ui);
         self.show_settings_modal_ui(ui);
+        mcp_ui::show_mcp_approval_modal(ui, &self.mcp_state, self.settings.language);
         self.show_update_toast(&ctx);
 
         // Crisp 1px outer frame border around the frameless window when not maximized
@@ -2872,8 +3069,85 @@ impl eframe::App for RctApp {
     }
 }
 
+impl RctApp {
+    fn save_mcp_config(&mut self) {
+        self.mcp_state.reload_config(self.mcp_config.clone());
+        if let Some(dir) = self.store.data_dir() {
+            let _ = self.mcp_config.save_to_dir(dir);
+        }
+    }
+
+    fn show_mcp_view(&mut self, ui: &mut egui::Ui) {
+        let action = mcp_ui::show_mcp_view(
+            ui,
+            &mut self.mcp_ui_state,
+            &mut self.mcp_config,
+            &self.mcp_state,
+            &self.store,
+            self.settings.language,
+        );
+        match action {
+            McpUiAction::None => {}
+            McpUiAction::SaveConfig => {
+                self.save_mcp_config();
+            }
+            McpUiAction::StopServer => {
+                if let Some(srv) = self.mcp_server.take() {
+                    srv.stop();
+                }
+                self.mcp_config.enabled = false;
+                self.save_mcp_config();
+            }
+            McpUiAction::StartServer => {
+                if let Some(srv) = self.mcp_server.take() {
+                    srv.stop();
+                }
+                self.mcp_config.enabled = true;
+                self.save_mcp_config();
+                match McpServerHandle::start(
+                    &self.runtime,
+                    Arc::clone(&self.mcp_state),
+                    self.mcp_config.port,
+                ) {
+                    Ok(h) => {
+                        self.mcp_server = Some(h);
+                        self.mcp_ui_state.error = None;
+                    }
+                    Err(e) => {
+                        self.mcp_config.enabled = false;
+                        self.mcp_ui_state.error = Some(e.to_string());
+                        self.save_mcp_config();
+                    }
+                }
+            }
+            McpUiAction::RestartServer(port) => {
+                if let Some(srv) = self.mcp_server.take() {
+                    srv.stop();
+                }
+                self.mcp_config.port = port;
+                self.mcp_config.enabled = true;
+                self.save_mcp_config();
+                match McpServerHandle::start(&self.runtime, Arc::clone(&self.mcp_state), port) {
+                    Ok(h) => {
+                        self.mcp_server = Some(h);
+                        self.mcp_ui_state.error = None;
+                    }
+                    Err(e) => {
+                        self.mcp_config.enabled = false;
+                        self.mcp_ui_state.error = Some(e.to_string());
+                        self.save_mcp_config();
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Drop for RctApp {
     fn drop(&mut self) {
+        if let Some(srv) = self.mcp_server.take() {
+            srv.stop();
+        }
         for sess in &mut self.sessions {
             sess.media_state.release_all();
             sess.disconnect();

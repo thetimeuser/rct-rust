@@ -139,6 +139,10 @@ pub fn primary_button_sized(text: &str, min_size: Vec2) -> egui::Button<'_> {
         .min_size(min_size)
 }
 
+pub fn regular_button(text: &str) -> egui::Button<'_> {
+    regular_button_sized(text, Vec2::new(0.0, 28.0))
+}
+
 pub fn regular_button_sized(text: &str, min_size: Vec2) -> egui::Button<'_> {
     egui::Button::new(egui::RichText::new(text).color(TEXT_PRIMARY).size(12.0))
         .fill(BG_SURFACE_ALT)

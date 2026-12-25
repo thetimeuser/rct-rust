@@ -705,14 +705,21 @@ pub fn show_terminal(
             ui.horizontal(|ui| {
                 ui.set_min_height(18.0);
                 let footer_text = if connected {
-                    match latency_ms {
-                        Some(ms) => format!("Connected via SSH v2  •  AES-256-GCM  •  Latency: {ms} ms"),
-                        None => "Connected via SSH v2  •  AES-256-GCM".to_owned(),
+                    match (lang, latency_ms) {
+                        (crate::i18n::Language::Ru, Some(ms)) => {
+                            format!("Подключено по SSH v2  •  Задержка: {ms} мс")
+                        }
+                        (crate::i18n::Language::En, Some(ms)) => {
+                            format!("Connected via SSH v2  •  Latency: {ms} ms")
+                        }
+                        (crate::i18n::Language::Ru, None) => "Подключено по SSH v2".to_owned(),
+                        (crate::i18n::Language::En, None) => "Connected via SSH v2".to_owned(),
                     }
                 } else if let Some(hint) = status_hint {
-                    format!("{hint}  •  SSH v2  •  AES-256-GCM")
+                    format!("{hint}  •  SSH v2")
                 } else {
-                    "Disconnected  •  SSH v2".to_owned()
+                    lang.t("Отключено  •  SSH v2", "Disconnected  •  SSH v2")
+                        .to_owned()
                 };
                 ui.label(
                     egui::RichText::new(footer_text)

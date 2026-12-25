@@ -1,7 +1,7 @@
 use crate::i18n::Language;
 use crate::loader_ui::{self, BtnStyle, IconKind};
 use crate::media_engine::{
-    self, AudioPlayerHandle, MediaCommand, VideoPlayerHandle, EQ_BARS, WAVEFORM_BARS,
+    self, AudioPlayerHandle, MediaCommand, VideoPlayerHandle, WAVEFORM_BARS,
 };
 use crate::media_meta::{ImageMetadata, MediaKind};
 use crate::settings::AppSettings;
@@ -63,7 +63,6 @@ pub struct MediaTab {
     // Sub-panel toggles matching Picture 2 toolbar
     pub show_info: bool,
     pub show_tags: bool,
-    pub show_equalizer: bool,
 }
 
 impl MediaTab {
@@ -98,7 +97,6 @@ impl MediaTab {
             rotation_steps: 0,
             show_info: false,
             show_tags: false,
-            show_equalizer: true,
         }
     }
 
@@ -396,8 +394,8 @@ pub fn show_media_pane(
                         tab.show_tags = false;
                     }
                 }
-                if tab.kind == MediaKind::Audio {
-                    if loader_ui::icon_button(
+                if tab.kind == MediaKind::Audio
+                    && loader_ui::icon_button(
                         ui,
                         IconKind::Tag,
                         lang.t("Теги / ID3", "Tags / ID3"),
@@ -406,23 +404,10 @@ pub fn show_media_pane(
                         if tab.show_tags { BtnStyle::Primary } else { BtnStyle::Default },
                     )
                     .clicked()
-                    {
-                        tab.show_tags = !tab.show_tags;
-                        if tab.show_tags {
-                            tab.show_info = false;
-                        }
-                    }
-                    if loader_ui::icon_button(
-                        ui,
-                        IconKind::Equalizer,
-                        lang.t("Эквалайзер", "Equalizer"),
-                        26.0,
-                        true,
-                        if tab.show_equalizer { BtnStyle::Primary } else { BtnStyle::Default },
-                    )
-                    .clicked()
-                    {
-                        tab.show_equalizer = !tab.show_equalizer;
+                {
+                    tab.show_tags = !tab.show_tags;
+                    if tab.show_tags {
+                        tab.show_info = false;
                     }
                 }
                 if tab.kind == MediaKind::Image && !tab.loading {
@@ -776,7 +761,7 @@ fn paint_vinyl_artwork(painter: &egui::Painter, rect: Rect, time: f32, playing: 
 }
 
 fn show_audio_body(ui: &mut egui::Ui, tab: &mut MediaTab, inner_w: f32, lang: Language) {
-    let (playing, pos_secs, dur_secs, eq_bars) = tab
+    let (playing, pos_secs, dur_secs) = tab
         .audio
         .as_ref()
         .map(|a| {
@@ -784,10 +769,9 @@ fn show_audio_body(ui: &mut egui::Ui, tab: &mut MediaTab, inner_w: f32, lang: La
                 a.state.is_playing(),
                 a.state.position_secs(),
                 a.state.duration_secs(),
-                a.state.eq_snapshot(),
             )
         })
-        .unwrap_or((false, 0.0, 0.0, [0.0; EQ_BARS]));
+        .unwrap_or((false, 0.0, 0.0));
 
     let meta = tab
         .audio
@@ -1027,33 +1011,7 @@ fn show_audio_body(ui: &mut egui::Ui, tab: &mut MediaTab, inner_w: f32, lang: La
     // ─── Transport Controls Row ───────────────────────────────────────────────
     show_transport_row(ui, tab, inner_w, playing, pos_secs, dur_secs, true);
 
-    // ─── Equalizer Spectrum Bar Visualizer ────────────────────────────────────
-    if tab.show_equalizer {
-        ui.add_space(12.0);
-        let eq_h = 46.0;
-        let (eq_rect, _) = ui.allocate_exact_size(Vec2::new(wave_w, eq_h), Sense::hover());
-        let ep = ui.painter_at(eq_rect);
-        let n = EQ_BARS;
-        let ew = eq_rect.width() / n as f32;
-        for (i, v) in eq_bars.iter().enumerate() {
-            let t = i as f32 / (n - 1).max(1) as f32;
-            let bar_col = Color32::from_rgb(
-                (56.0 + 112.0 * t) as u8,
-                (189.0 - 104.0 * t) as u8,
-                (248.0 - 2.0 * t) as u8,
-            );
-            let h = (v * eq_h).max(2.0);
-            let x = eq_rect.min.x + i as f32 * ew + 1.5;
-            let bw = (ew - 3.0).max(2.0);
-            let r = Rect::from_min_max(
-                Pos2::new(x, eq_rect.max.y - h),
-                Pos2::new(x + bw, eq_rect.max.y),
-            );
-            ep.rect_filled(r, CornerRadius::same(2), bar_col);
-        }
-    }
-
-    ui.add_space(12.0);
+    ui.add_space(16.0);
 
     // ─── 5-Column Metadata Footer Card (matching Picture 2) ───────────────────
     let codec_str = if meta.codec.is_empty() {

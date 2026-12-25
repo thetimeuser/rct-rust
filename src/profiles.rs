@@ -123,6 +123,10 @@ impl ProfileStore {
         self.profiles_path.parent()
     }
 
+    pub fn vault(&self) -> &VaultCipher {
+        &self.vault
+    }
+
     pub fn find(&self, id: Uuid) -> Option<&ServerProfile> {
         self.profiles.iter().find(|p| p.id == id)
     }

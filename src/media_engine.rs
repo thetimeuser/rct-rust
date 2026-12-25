@@ -16,7 +16,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const WAVEFORM_BARS: usize = 104;
-pub const EQ_BARS: usize = 42;
 #[cfg(windows)]
 const OUT_SAMPLE_RATE: u32 = 44100;
 #[cfg(windows)]
@@ -43,7 +42,6 @@ pub struct SharedPlaybackState {
     pub playing: Arc<AtomicBool>,
     pub position_ms: Arc<AtomicU32>,
     pub duration_ms: Arc<AtomicU32>,
-    pub eq_bars: Arc<Mutex<[f32; EQ_BARS]>>,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub error: Arc<Mutex<Option<String>>>,
 }
@@ -54,7 +52,6 @@ impl Default for SharedPlaybackState {
             playing: Arc::new(AtomicBool::new(false)),
             position_ms: Arc::new(AtomicU32::new(0)),
             duration_ms: Arc::new(AtomicU32::new(0)),
-            eq_bars: Arc::new(Mutex::new([0.0; EQ_BARS])),
             error: Arc::new(Mutex::new(None)),
         }
     }
@@ -71,10 +68,6 @@ impl SharedPlaybackState {
 
     pub fn duration_secs(&self) -> f64 {
         self.duration_ms.load(Ordering::Relaxed) as f64 / 1000.0
-    }
-
-    pub fn eq_snapshot(&self) -> [f32; EQ_BARS] {
-        self.eq_bars.lock().map(|g| *g).unwrap_or([0.0; EQ_BARS])
     }
 }
 
@@ -403,42 +396,6 @@ fn compute_waveform(pcm: &[i16], channels: usize, bars: usize) -> Vec<f32> {
         *p = (*p / max_p).clamp(0.08, 1.0);
     }
     peaks
-}
-
-#[cfg(windows)]
-fn compute_eq_bars(pcm: &[i16], channels: usize, frame_pos: usize, playing: bool) -> [f32; EQ_BARS] {
-    let mut out = [0.0f32; EQ_BARS];
-    let ch = channels.max(1);
-    let total_frames = pcm.len() / ch;
-    if !playing || total_frames < 256 {
-        return out;
-    }
-    let win = 1024usize.min(total_frames);
-    let start = frame_pos.min(total_frames.saturating_sub(win));
-    for (b, bar) in out.iter_mut().enumerate() {
-        let freq_cycles = 1.0 + (b as f32 * 0.65).powf(1.38);
-        let mut re = 0.0f32;
-        let mut im = 0.0f32;
-        let samples = 64usize;
-        let step = (win / samples).max(1);
-        for k in 0..samples {
-            let idx = start + k * step;
-            if idx >= total_frames {
-                break;
-            }
-            let mut s = 0.0f32;
-            for c in 0..ch {
-                s += pcm[idx * ch + c] as f32 / 32768.0;
-            }
-            s /= ch as f32;
-            let phase = std::f32::consts::TAU * freq_cycles * (k as f32) / (samples as f32);
-            re += s * phase.cos();
-            im += s * phase.sin();
-        }
-        let mag = (re * re + im * im).sqrt() / (samples as f32 * 0.24);
-        *bar = mag.clamp(0.04, 1.0);
-    }
-    out
 }
 
 #[cfg(windows)]
@@ -1251,21 +1208,12 @@ pub fn spawn_audio_player(path: &Path, ctx: eframe::egui::Context) -> AudioPlaye
                 );
                 let pos_ms = ((heard / actual_sr as f64) * 1000.0) as u32;
                 state_bg.position_ms.store(pos_ms, Ordering::Relaxed);
-                let eq = compute_eq_bars(&pcm, ch_usize, heard as usize, playing);
-                if let Ok(mut g) = state_bg.eq_bars.lock() {
-                    *g = eq;
-                }
                 if last_ui_repaint.elapsed().as_millis() >= 33 {
                     last_ui_repaint = Instant::now();
                     ctx.request_repaint();
                 }
                 thread::sleep(Duration::from_millis(6));
             } else {
-                if let Ok(mut g) = state_bg.eq_bars.lock() {
-                    for bar in g.iter_mut() {
-                        *bar *= 0.85;
-                    }
-                }
                 thread::sleep(Duration::from_millis(20));
             }
         }

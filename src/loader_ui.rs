@@ -243,7 +243,7 @@ pub enum IconKind {
     Volume,
     Info,
     Tag,
-    Equalizer,
+    Plug,
     Back,
     Close,
     Update,
@@ -555,13 +555,13 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Co
             ));
             painter.circle_filled(Pos2::new(c.x + 1.8, c.y - 1.8), 1.0, color);
         }
-        IconKind::Equalizer => {
-            for (dx, h) in [(-4.0, 4.0), (-1.3, 8.5), (1.3, 5.8), (4.0, 9.5)] {
-                painter.line_segment(
-                    [Pos2::new(c.x + dx, c.y + 4.5), Pos2::new(c.x + dx, c.y + 4.5 - h)],
-                    Stroke::new(1.5, color),
-                );
-            }
+        IconKind::Plug => {
+            // Clean electric plug / connector node glyph
+            painter.line_segment([Pos2::new(c.x - 2.0, c.y - 4.8), Pos2::new(c.x - 2.0, c.y - 1.6)], s);
+            painter.line_segment([Pos2::new(c.x + 2.0, c.y - 4.8), Pos2::new(c.x + 2.0, c.y - 1.6)], s);
+            let body = Rect::from_min_max(Pos2::new(c.x - 4.0, c.y - 1.6), Pos2::new(c.x + 4.0, c.y + 1.8));
+            painter.rect_stroke(body, CornerRadius::same(2), s, egui::StrokeKind::Inside);
+            painter.line_segment([Pos2::new(c.x, c.y + 1.8), Pos2::new(c.x, c.y + 4.8)], s);
         }
         IconKind::Back => {
             painter.line_segment([Pos2::new(c.x + 4.0, c.y), Pos2::new(c.x - 3.6, c.y)], s);

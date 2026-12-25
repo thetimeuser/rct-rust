@@ -195,7 +195,7 @@ impl SessionHandle {
     }
 }
 
-struct SshClientHandler;
+pub(crate) struct SshClientHandler;
 
 impl client::Handler for SshClientHandler {
     type Error = russh::Error;
@@ -209,7 +209,46 @@ impl client::Handler for SshClientHandler {
     }
 }
 
-async fn authenticate(
+pub(crate) async fn connect_ssh(
+    params: &ConnectionParams,
+) -> Result<client::Handle<SshClientHandler>> {
+    let mut config = client::Config::default();
+    config.inactivity_timeout = None;
+    config.keepalive_interval = Some(Duration::from_secs(20));
+    config.keepalive_max = 3;
+    let config = Arc::new(config);
+
+    let addr = (params.host.as_str(), params.port);
+    let mut handle = match tokio::time::timeout(
+        Duration::from_secs(12),
+        client::connect(config, addr, SshClientHandler),
+    )
+    .await
+    {
+        Ok(Ok(h)) => h,
+        Ok(Err(e)) => {
+            anyhow::bail!("Ошибка подключения к {}:{}: {e}", params.host, params.port);
+        }
+        Err(_) => {
+            anyhow::bail!("Таймаут подключения к {}:{} (12 сек)", params.host, params.port);
+        }
+    };
+
+    match authenticate(&mut handle, &params.username, &params.password).await {
+        Ok(true) => Ok(handle),
+        Ok(false) => {
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+            anyhow::bail!("Отказано в доступе: неверный логин или пароль");
+        }
+        Err(e) => {
+            anyhow::bail!("Ошибка аутентификации: {e}");
+        }
+    }
+}
+
+pub(crate) async fn authenticate(
     handle: &mut client::Handle<SshClientHandler>,
     username: &str,
     password: &str,
@@ -251,56 +290,13 @@ async fn run_session(
         egui_ctx.request_repaint();
     };
 
-    let mut config = client::Config::default();
-    config.inactivity_timeout = None;
-    config.keepalive_interval = Some(Duration::from_secs(20));
-    config.keepalive_max = 3;
-    let config = Arc::new(config);
-
-    let addr = (params.host.as_str(), params.port);
-    let mut handle = match tokio::time::timeout(
-        Duration::from_secs(12),
-        client::connect(config, addr, SshClientHandler),
-    )
-    .await
-    {
-        Ok(Ok(h)) => h,
-        Ok(Err(e)) => {
-            emit(SessionEvent::ConnectError(format!(
-                "Ошибка подключения к {}:{}: {e}",
-                params.host, params.port
-            )));
-            return;
-        }
-        Err(_) => {
-            emit(SessionEvent::ConnectError(format!(
-                "Таймаут подключения к {}:{} (12 сек)",
-                params.host, params.port
-            )));
+    let handle = match connect_ssh(&params).await {
+        Ok(h) => Arc::new(h),
+        Err(e) => {
+            emit(SessionEvent::ConnectError(e.to_string()));
             return;
         }
     };
-
-    match authenticate(&mut handle, &params.username, &params.password).await {
-        Ok(true) => {}
-        Ok(false) => {
-            emit(SessionEvent::ConnectError(
-                "Отказано в доступе: неверный логин или пароль".to_owned(),
-            ));
-            let _ = handle
-                .disconnect(russh::Disconnect::ByApplication, "", "en")
-                .await;
-            return;
-        }
-        Err(e) => {
-            emit(SessionEvent::ConnectError(format!(
-                "Ошибка аутентификации: {e}"
-            )));
-            return;
-        }
-    }
-
-    let handle = Arc::new(handle);
 
     // Open interactive PTY channel
     let pty_channel = match handle.channel_open_session().await {
@@ -1158,7 +1154,7 @@ pub fn shell_quote_single(s: &str) -> String {
 
 const MAX_DELETE_DEPTH: usize = 16;
 
-fn remove_dir_recursive<'a>(
+pub(crate) fn remove_dir_recursive<'a>(
     sftp: &'a SftpSession,
     path: &'a str,
     depth: usize,
@@ -1196,7 +1192,7 @@ fn remove_dir_recursive<'a>(
     })
 }
 
-async fn list_remote_dir(sftp: &SftpSession, path: &str) -> Result<(String, Vec<RemoteEntry>)> {
+pub(crate) async fn list_remote_dir(sftp: &SftpSession, path: &str) -> Result<(String, Vec<RemoteEntry>)> {
     let target = if path.trim().is_empty() { "." } else { path };
     let resolved = sftp
         .canonicalize(target)

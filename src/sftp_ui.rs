@@ -105,6 +105,8 @@ fn compute_columns(total_w: f32) -> Columns {
 pub struct SftpPaneState {
     pub current_path: String,
     pub path_input: String,
+    pub editing_path: bool,
+    focus_path_input: bool,
     pub entries: Vec<RemoteEntry>,
     pub selected_paths: BTreeSet<String>,
     selection_anchor: Option<String>,
@@ -142,6 +144,8 @@ impl Default for SftpPaneState {
         Self {
             current_path: "/".to_owned(),
             path_input: "/".to_owned(),
+            editing_path: false,
+            focus_path_input: false,
             entries: Vec::new(),
             selected_paths: BTreeSet::new(),
             selection_anchor: None,
@@ -189,6 +193,8 @@ impl SftpPaneState {
         let changed_dir = self.current_path != path;
         self.current_path = path.clone();
         self.path_input = path;
+        self.editing_path = false;
+        self.focus_path_input = false;
         self.entries = entries;
         self.loading = false;
         self.loading_finished_at = Some(Instant::now());
@@ -509,16 +515,16 @@ pub fn show_sftp_pane(
                     draw_sftp_title(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
-                        nav_cd = loader_ui::icon_button(ui, IconKind::Terminal, "cd в консоли", 26.0, connected, BtnStyle::Default)
-                            .on_hover_text("Перейти в текущую папку в SSH-консоли слева")
+                        nav_cd = loader_ui::icon_button(ui, IconKind::Terminal, lang.t("cd в консоли", "cd in console"), 26.0, connected, BtnStyle::Default)
+                            .on_hover_text(lang.t("Перейти в текущую папку в SSH-консоли слева", "cd into current folder in SSH console"))
                             .clicked();
-                        nav_refresh = loader_ui::icon_button(ui, IconKind::Refresh, "Обновить", 26.0, connected, BtnStyle::Default)
-                            .on_hover_text("Обновить список (F5)")
+                        nav_refresh = loader_ui::icon_button(ui, IconKind::Refresh, lang.t("Обновить", "Refresh"), 26.0, connected, BtnStyle::Default)
+                            .on_hover_text(lang.t("Обновить список (F5)", "Refresh list (F5)"))
                             .clicked();
-                        nav_home = loader_ui::icon_button(ui, IconKind::Home, "Домой", 26.0, connected, BtnStyle::Default)
+                        nav_home = loader_ui::icon_button(ui, IconKind::Home, lang.t("Домой", "Home"), 26.0, connected, BtnStyle::Default)
                             .clicked();
-                        nav_up = loader_ui::icon_button(ui, IconKind::Up, "Вверх", 26.0, connected && state.current_path != "/", BtnStyle::Default)
-                            .on_hover_text("На уровень выше (Backspace)")
+                        nav_up = loader_ui::icon_button(ui, IconKind::Up, lang.t("Вверх", "Up"), 26.0, connected && state.current_path != "/", BtnStyle::Default)
+                            .on_hover_text(lang.t("На уровень выше (Backspace)", "Parent folder (Backspace)"))
                             .clicked();
                     });
                 });
@@ -529,10 +535,10 @@ pub fn show_sftp_pane(
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                    nav_up = loader_ui::icon_button(ui, IconKind::Up, "Вверх", 25.0, connected && state.current_path != "/", BtnStyle::Default).clicked();
-                    nav_home = loader_ui::icon_button(ui, IconKind::Home, "Домой", 25.0, connected, BtnStyle::Default).clicked();
-                    nav_refresh = loader_ui::icon_button(ui, IconKind::Refresh, "Обновить", 25.0, connected, BtnStyle::Default).clicked();
-                    nav_cd = loader_ui::icon_button(ui, IconKind::Terminal, "cd в консоли", 25.0, connected, BtnStyle::Default).clicked();
+                    nav_up = loader_ui::icon_button(ui, IconKind::Up, lang.t("Вверх", "Up"), 25.0, connected && state.current_path != "/", BtnStyle::Default).clicked();
+                    nav_home = loader_ui::icon_button(ui, IconKind::Home, lang.t("Домой", "Home"), 25.0, connected, BtnStyle::Default).clicked();
+                    nav_refresh = loader_ui::icon_button(ui, IconKind::Refresh, lang.t("Обновить", "Refresh"), 25.0, connected, BtnStyle::Default).clicked();
+                    nav_cd = loader_ui::icon_button(ui, IconKind::Terminal, lang.t("cd в консоли", "cd in console"), 25.0, connected, BtnStyle::Default).clicked();
                 });
             }
             if nav_cd {
@@ -554,83 +560,161 @@ pub fn show_sftp_pane(
                 let _ = sftp_tx.send(SftpCommand::ListDir(parent));
             }
 
-            // Row 2: Clickable Breadcrumbs
-            let segments = split_breadcrumbs(&state.current_path);
-            let mut crumb_nav: Option<String> = None;
-            egui::ScrollArea::horizontal()
-                .id_salt(id_salt.with("breadcrumbs_scroll"))
-                .auto_shrink([false, true])
-                .max_width(inner_w)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(17.0);
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        for (idx, (label, full_path)) in segments.iter().enumerate() {
-                            let is_last = idx + 1 == segments.len();
-                            let color = if is_last {
-                                theme::TEXT_PRIMARY
-                            } else {
-                                theme::ACCENT_BLUE_HOVER
-                            };
-                            let btn = egui::Button::new(
-                                egui::RichText::new(label)
-                                    .size(11.5)
-                                    .monospace()
-                                    .color(color),
-                            )
-                            .frame(false);
-                            if ui.add_enabled(connected, btn).clicked() && !is_last {
-                                crumb_nav = Some(full_path.clone());
-                            }
-                            if !is_last && label != "/" {
-                                ui.label(
-                                    egui::RichText::new("/")
-                                        .size(11.5)
-                                        .color(theme::TEXT_MUTED),
-                                );
-                            }
-                        }
-                    });
-                });
-            if let Some(target) = crumb_nav {
-                state.begin_nav(target.clone());
-                let _ = sftp_tx.send(SftpCommand::ListDir(target));
+            // Ctrl+L activates inline path editing
+            if connected
+                && !state.has_open_modal()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::L))
+            {
+                state.path_input = state.current_path.clone();
+                state.editing_path = true;
+                state.focus_path_input = true;
             }
 
-            // Row 3: Editable Path Input + Go button
-            ui.horizontal(|ui| {
-                ui.set_min_height(28.0);
-                let go_w = 34.0;
-                let path_w = (inner_w - go_w - 6.0).max(80.0);
-                let resp = ui.add_enabled(
-                    connected,
-                    egui::TextEdit::singleline(&mut state.path_input)
-                        .font(FontId::monospace(12.0))
-                        .min_size(Vec2::new(path_w, 28.0))
-                        .desired_width(path_w)
-                        .align(Align2::LEFT_CENTER)
-                        .hint_text("/root"),
-                );
-                if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            // Row 2: Unified Breadcrumbs / Editable Address Bar (like Explorer / VS Code)
+            let addr_stroke = if state.editing_path {
+                Stroke::new(1.0, theme::ACCENT_BLUE)
+            } else {
+                Stroke::new(1.0, theme::BORDER_SUBTLE)
+            };
+            if !state.editing_path {
+                let segments = split_breadcrumbs(&state.current_path);
+                let mut crumb_nav: Option<String> = None;
+                let mut enter_edit = false;
+                egui::Frame::new()
+                    .fill(theme::BG_INPUT)
+                    .stroke(addr_stroke)
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.set_width((inner_w - 18.0).max(80.0));
+                        ui.set_min_height(22.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let edit_btn_w = 22.0;
+                            let scroll_w = (ui.available_width() - edit_btn_w - 4.0).max(40.0);
+                            egui::ScrollArea::horizontal()
+                                .id_salt(id_salt.with("breadcrumbs_scroll"))
+                                .auto_shrink([false, true])
+                                .max_width(scroll_w)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.set_min_height(20.0);
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        for (idx, (label, full_path)) in segments.iter().enumerate() {
+                                            let is_last = idx + 1 == segments.len();
+                                            let color = if is_last {
+                                                theme::TEXT_PRIMARY
+                                            } else {
+                                                theme::ACCENT_BLUE_HOVER
+                                            };
+                                            let btn = egui::Button::new(
+                                                egui::RichText::new(label)
+                                                    .size(12.0)
+                                                    .monospace()
+                                                    .color(color),
+                                            )
+                                            .frame(false);
+                                            if ui.add_enabled(connected, btn).clicked() && !is_last {
+                                                crumb_nav = Some(full_path.clone());
+                                            }
+                                            if !is_last && label != "/" {
+                                                ui.label(
+                                                    egui::RichText::new("/")
+                                                        .size(11.5)
+                                                        .color(theme::TEXT_MUTED),
+                                                );
+                                            }
+                                        }
+                                        // Empty trailing clickable area -> switch to text input
+                                        let rem_w = ui.available_width().max(24.0);
+                                        let (_r, trail_resp) = ui.allocate_exact_size(
+                                            Vec2::new(rem_w, 20.0),
+                                            Sense::click(),
+                                        );
+                                        if connected
+                                            && trail_resp
+                                                .on_hover_cursor(egui::CursorIcon::Text)
+                                                .on_hover_text(lang.t(
+                                                    "Клик — редактировать путь (Ctrl+L)",
+                                                    "Click to edit path (Ctrl+L)",
+                                                ))
+                                                .clicked()
+                                        {
+                                            enter_edit = true;
+                                        }
+                                    });
+                                });
+                            if loader_ui::icon_button(
+                                ui,
+                                IconKind::Edit,
+                                "",
+                                20.0,
+                                connected,
+                                BtnStyle::Default,
+                            )
+                            .on_hover_text(lang.t(
+                                "Редактировать путь (Ctrl+L)",
+                                "Edit path (Ctrl+L)",
+                            ))
+                            .clicked()
+                            {
+                                enter_edit = true;
+                            }
+                        });
+                    });
+                if let Some(target) = crumb_nav {
+                    state.begin_nav(target.clone());
+                    let _ = sftp_tx.send(SftpCommand::ListDir(target));
+                } else if enter_edit {
                     state.path_input = state.current_path.clone();
-                    resp.surrender_focus();
+                    state.editing_path = true;
+                    state.focus_path_input = true;
                 }
-                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let go_clicked = ui
-                    .add_enabled(
+            } else {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(28.0);
+                    let go_w = 34.0;
+                    let path_w = (inner_w - go_w - 6.0).max(80.0);
+                    let resp = ui.add_enabled(
                         connected,
-                        theme::regular_button_sized("→", Vec2::new(go_w, 28.0)),
-                    )
-                    .on_hover_text("Перейти по указанному пути")
-                    .clicked();
-                if enter || go_clicked {
-                    let target = state.path_input.trim().to_owned();
-                    if !target.is_empty() {
-                        state.begin_nav(target.clone());
-                        let _ = sftp_tx.send(SftpCommand::ListDir(target));
+                        egui::TextEdit::singleline(&mut state.path_input)
+                            .id(id_salt.with("path_input_edit"))
+                            .font(FontId::monospace(12.0))
+                            .min_size(Vec2::new(path_w, 28.0))
+                            .desired_width(path_w)
+                            .align(Align2::LEFT_CENTER)
+                            .hint_text("/root"),
+                    );
+                    if state.focus_path_input {
+                        resp.request_focus();
+                        state.focus_path_input = false;
                     }
-                }
-            });
+                    let esc = resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape));
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let go_resp = ui
+                        .add_enabled(
+                            connected,
+                            theme::regular_button_sized("→", Vec2::new(go_w, 28.0)),
+                        )
+                        .on_hover_text(lang.t("Перейти по указанному пути", "Go to path"));
+                    let go_clicked = go_resp.clicked();
+                    if esc {
+                        state.path_input = state.current_path.clone();
+                        state.editing_path = false;
+                        resp.surrender_focus();
+                    } else if enter || go_clicked {
+                        let target = state.path_input.trim().to_owned();
+                        state.editing_path = false;
+                        if !target.is_empty() {
+                            state.begin_nav(target.clone());
+                            let _ = sftp_tx.send(SftpCommand::ListDir(target));
+                        }
+                    } else if resp.lost_focus() && !go_resp.hovered() && !go_resp.is_pointer_button_down_on() {
+                        state.path_input = state.current_path.clone();
+                        state.editing_path = false;
+                    }
+                });
+            }
         });
 
     // ─── Section 2: Action Toolbar & Filter Bar ───────────────────────────────

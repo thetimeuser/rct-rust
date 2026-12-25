@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const GITHUB_REPO: &str = "thetimeuser/rct-rust";
-pub const CURRENT_VERSION: &str = "0.1.2fix";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallMode {
