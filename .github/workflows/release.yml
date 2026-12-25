@@ -7,16 +7,66 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and upload (e.g. v0.1.2fix)"
+        description: "Release tag to build and upload (e.g. v0.2.0)"
         required: true
-        default: "v0.1.2fix"
+        default: "v0.2.0"
         type: string
+      os:
+        description: "Which platform(s) to build and publish"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - windows
+          - linux
+          - macos
 
 permissions:
   contents: write
 
 jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      ver: ${{ steps.meta.outputs.ver }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure GitHub Release exists
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          VER="${VER#V}"
+
+          python3 - "$VER" <<'PY'
+          import re, sys, pathlib
+          ver = sys.argv[1]
+          notes = f"RCT v{ver}"
+          cl_path = pathlib.Path("CHANGELOG.md")
+          if cl_path.exists():
+              cl = cl_path.read_text(encoding="utf-8")
+              m = re.search(rf"(?ms)^## \[{re.escape(ver)}\].*?(?=^## \[|\Z)", cl)
+              if m:
+                  notes = m.group(0).strip()
+          pathlib.Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
+          PY
+
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "RCT $TAG" --notes-file release_notes.md
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+
   build-windows:
+    needs: [create-release]
+    if: github.event_name == 'push' || inputs.os == 'all' || inputs.os == 'windows'
     runs-on: windows-latest
     defaults:
       run:
@@ -31,6 +81,9 @@ jobs:
           rustup default stable
           rustc --version
           cargo --version
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
 
       - name: Run tests
         run: cargo test --locked --all-targets
@@ -58,21 +111,37 @@ jobs:
           Write-Host "Payload ready: size=$exeSize sha256=$exeSha"
           cargo build --release --locked --bin rct_installer
 
-      - name: Package Windows artifacts
+      - name: Upload Windows binaries immediately to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
-          $ver = $tag.TrimStart('v', 'V')
+          $tag = "${{ needs.create-release.outputs.tag }}"
+          $ver = "${{ needs.create-release.outputs.ver }}"
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
-          Copy-Item -Path "target\release\rct_rust.exe" -Destination "dist\rct_${ver}_portable.exe" -Force
-          Copy-Item -Path "target\release\rct_installer.exe" -Destination "dist\rct_${ver}_stable.exe" -Force
+          $portable = "dist\rct_${ver}_portable.exe"
+          $stable = "dist\rct_${ver}_stable.exe"
+          Copy-Item -Path "target\release\rct_rust.exe" -Destination $portable -Force
+          Copy-Item -Path "target\release\rct_installer.exe" -Destination $stable -Force
 
-      - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist-windows
-          path: dist/*
+          $pHash = (Get-FileHash -Path $portable -Algorithm SHA256).Hash.ToLower()
+          $sHash = (Get-FileHash -Path $stable -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$pHash  rct_${ver}_portable.exe",
+            "$sHash  rct_${ver}_stable.exe"
+          ) | Out-File -FilePath "dist\SHA256SUMS_windows.txt" -Encoding ascii
+
+          # Upload Windows binaries right away so users don't wait for Linux/macOS
+          gh release upload $tag $portable $stable "dist\SHA256SUMS_windows.txt" --clobber
+          # Also seed SHA256SUMS.txt if it doesn't exist yet (so Windows auto-updater works immediately)
+          $existingSums = (gh release view $tag --json assets --jq '.assets[].name') -contains 'SHA256SUMS.txt'
+          if (-not $existingSums) {
+            Copy-Item -Path "dist\SHA256SUMS_windows.txt" -Destination "dist\SHA256SUMS.txt" -Force
+            gh release upload $tag "dist\SHA256SUMS.txt" --clobber
+          }
 
   build-linux:
+    needs: [create-release]
+    if: github.event_name == 'push' || inputs.os == 'all' || inputs.os == 'linux'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -90,28 +159,31 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
       - name: Run tests
         run: cargo test --locked --bin rct_rust
 
       - name: Build Linux x86_64 binary
         run: cargo build --release --locked --bin rct_rust
 
-      - name: Package Linux artifact
+      - name: Upload Linux binary immediately to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          VER="${TAG#v}"
-          VER="${VER#V}"
+          TAG="${{ needs.create-release.outputs.tag }}"
+          VER="${{ needs.create-release.outputs.ver }}"
           mkdir -p dist
-          tar -czf "dist/rct_${VER}_linux_x86_64.tar.gz" -C target/release rct_rust
-
-      - name: Upload Linux artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist-linux
-          path: dist/*
+          ARCHIVE="dist/rct_${VER}_linux_x86_64.tar.gz"
+          tar -czf "$ARCHIVE" -C target/release rct_rust
+          (cd dist && sha256sum "rct_${VER}_linux_x86_64.tar.gz" > SHA256SUMS_linux.txt)
+          gh release upload "$TAG" "$ARCHIVE" dist/SHA256SUMS_linux.txt --clobber
 
   build-macos:
-    runs-on: macos-latest
+    needs: [create-release]
+    if: github.event_name == 'push' || inputs.os == 'all' || inputs.os == 'macos'
+    runs-on: macos-14
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -124,6 +196,9 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
       - name: Run tests
         run: cargo test --locked --bin rct_rust
 
@@ -132,65 +207,54 @@ jobs:
           cargo build --release --locked --bin rct_rust --target aarch64-apple-darwin
           cargo build --release --locked --bin rct_rust --target x86_64-apple-darwin
 
-      - name: Package macOS artifacts
-        run: |
-          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          VER="${TAG#v}"
-          VER="${VER#V}"
-          mkdir -p dist
-          tar -czf "dist/rct_${VER}_macos_arm64.tar.gz" -C target/aarch64-apple-darwin/release rct_rust
-          tar -czf "dist/rct_${VER}_macos_x86_64.tar.gz" -C target/x86_64-apple-darwin/release rct_rust
-
-      - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist-macos
-          path: dist/*
-
-  publish-release:
-    needs: [build-windows, build-linux, build-macos]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Generate SHA256SUMS.txt and release notes
-        id: pkg
-        run: |
-          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          VER="${TAG#v}"
-          VER="${VER#V}"
-          ls -lh dist/
-          (cd dist && sha256sum rct_* > SHA256SUMS.txt)
-          cat dist/SHA256SUMS.txt
-
-          python3 - "$VER" <<'PY'
-          import re, sys, pathlib
-          ver = sys.argv[1]
-          notes = f"RCT v{ver}"
-          cl_path = pathlib.Path("CHANGELOG.md")
-          if cl_path.exists():
-              cl = cl_path.read_text(encoding="utf-8")
-              m = re.search(rf"(?ms)^## \[{re.escape(ver)}\].*?(?=^## \[|\Z)", cl)
-              if m:
-                  notes = m.group(0).strip()
-          pathlib.Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
-          PY
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
-      - name: Publish GitHub Release
+      - name: Upload macOS binaries immediately to Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ steps.pkg.outputs.tag }}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-          else
-            gh release create "$TAG" dist/* --title "RCT $TAG" --notes-file release_notes.md
+          TAG="${{ needs.create-release.outputs.tag }}"
+          VER="${{ needs.create-release.outputs.ver }}"
+          mkdir -p dist
+          tar -czf "dist/rct_${VER}_macos_arm64.tar.gz" -C target/aarch64-apple-darwin/release rct_rust
+          tar -czf "dist/rct_${VER}_macos_x86_64.tar.gz" -C target/x86_64-apple-darwin/release rct_rust
+          (cd dist && shasum -a 256 "rct_${VER}_macos_arm64.tar.gz" "rct_${VER}_macos_x86_64.tar.gz" > SHA256SUMS_macos.txt)
+          gh release upload "$TAG" "dist/rct_${VER}_macos_arm64.tar.gz" "dist/rct_${VER}_macos_x86_64.tar.gz" dist/SHA256SUMS_macos.txt --clobber
+
+  merge-checksums:
+    needs: [create-release, build-windows, build-linux, build-macos]
+    if: always() && needs.create-release.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge SHA256SUMS.txt from all available platform uploads
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.create-release.outputs.tag }}"
+          mkdir -p sums
+          gh release download "$TAG" -p 'SHA256SUMS*.txt' -D sums || true
+
+          python3 - <<'PY'
+          import pathlib
+          entries = {}
+          sums_dir = pathlib.Path("sums")
+          # Load existing unified file first, then override with fresher per-OS files
+          files = sorted(sums_dir.glob("SHA256SUMS*.txt"), key=lambda p: (0 if p.name == "SHA256SUMS.txt" else 1, p.name))
+          for f in files:
+              for raw in f.read_text(encoding="utf-8", errors="ignore").splitlines():
+                  parts = raw.strip().split()
+                  if len(parts) >= 2:
+                      h, name = parts[0].lower(), parts[1].lstrip("*")
+                      entries[name] = h
+          if entries:
+              out = "\n".join(f"{entries[k]}  {k}" for k in sorted(entries)) + "\n"
+              pathlib.Path("sums/SHA256SUMS.txt").write_text(out, encoding="ascii")
+              print(out)
+          PY
+
+          if [ -f sums/SHA256SUMS.txt ]; then
+            gh release upload "$TAG" sums/SHA256SUMS.txt --clobber
           fi
+          for part in SHA256SUMS_windows.txt SHA256SUMS_linux.txt SHA256SUMS_macos.txt; do
+            if [ -f "sums/$part" ]; then
+              gh release delete-asset "$TAG" "$part" --yes || true
+            fi
+          done
