@@ -3,18 +3,21 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum TrayCommand {
     ShowWindow,
     ExitApp,
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct TrayLabels {
     pub open: &'static str,
     pub exit: &'static str,
     pub tooltip: &'static str,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn tray_labels(english: bool) -> TrayLabels {
     if english {
         TrayLabels {
@@ -35,7 +38,9 @@ pub struct SystemTray {
     rx: mpsc::Receiver<TrayCommand>,
     english: Arc<AtomicBool>,
     exit_requested: Arc<AtomicBool>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     main_hwnd: Arc<AtomicIsize>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     tray_hwnd: Arc<AtomicIsize>,
 }
 
@@ -189,7 +194,8 @@ mod win32_tray {
         tx: mpsc::Sender<TrayCommand>,
         english: Arc<AtomicBool>,
         exit_requested: Arc<AtomicBool>,
-        main_hwnd: Arc<AtomicIsize>,
+        #[cfg_attr(not(windows), allow(dead_code))]
+    main_hwnd: Arc<AtomicIsize>,
         tray_hwnd: HWND,
         nid: NOTIFYICONDATAW,
         icon_owned: Option<HICON>,
@@ -385,7 +391,8 @@ mod win32_tray {
         tx: mpsc::Sender<TrayCommand>,
         english: Arc<AtomicBool>,
         exit_requested: Arc<AtomicBool>,
-        main_hwnd: Arc<AtomicIsize>,
+        #[cfg_attr(not(windows), allow(dead_code))]
+    main_hwnd: Arc<AtomicIsize>,
         tray_hwnd_slot: Arc<AtomicIsize>,
     ) {
         unsafe {
