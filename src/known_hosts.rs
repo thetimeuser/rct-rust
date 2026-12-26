@@ -7,8 +7,10 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub const KNOWN_HOSTS_FILENAME: &str = "known_hosts.json";
+static KNOWN_HOSTS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostKeyRecord {
@@ -126,6 +128,38 @@ impl KnownHostsStore {
         let bytes = serde_json::to_vec_pretty(&payload)?;
         write_atomic(&self.path, &bytes)
     }
+
+    /// Atomically reloads `known_hosts.json` under a process-wide mutex, inserts the key, and writes back.
+    pub fn trust_and_save_atomic(
+        dir: &Path,
+        host_port: &str,
+        algorithm: &str,
+        fingerprint: &str,
+        key_base64: &str,
+    ) -> Result<()> {
+        let _guard = KNOWN_HOSTS_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut store = Self::load(dir);
+        store.trust_and_save(host_port, algorithm, fingerprint, key_base64)
+    }
+
+    /// Atomically reloads `known_hosts.json` under a process-wide mutex, removes `host_port`, and writes back.
+    pub fn remove_host_atomic(dir: &Path, host_port: &str) -> Result<bool> {
+        let _guard = KNOWN_HOSTS_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut store = Self::load(dir);
+        let removed = store.hosts.remove(host_port).is_some();
+        if removed {
+            let payload = KnownHostsFile {
+                hosts: store.hosts.clone(),
+            };
+            let bytes = serde_json::to_vec_pretty(&payload)?;
+            write_atomic(&store.path, &bytes)?;
+        }
+        Ok(removed)
+    }
 }
 
 #[cfg(test)]
@@ -164,6 +198,47 @@ mod tests {
             reloaded.check(&hp, "ssh-rsa", k1),
             HostKeyCheck::Mismatch { .. }
         ));
+
+        assert!(KnownHostsStore::remove_host_atomic(&dir, &hp).unwrap());
+        let after_rm = KnownHostsStore::load(&dir);
+        assert!(matches!(
+            after_rm.check(&hp, "ssh-ed25519", k1),
+            HostKeyCheck::Unknown { .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_hosts_concurrent_trust_preserves_both_keys() {
+        let dir = std::env::temp_dir().join(format!("rct_kh_conc_{}", uuid::Uuid::new_v4()));
+        let d1 = dir.clone();
+        let d2 = dir.clone();
+        let k1 = b"host-one-ed25519-key".to_vec();
+        let k2 = b"host-two-ed25519-key".to_vec();
+        let fp1 = fingerprint_sha256(&k1);
+        let fp2 = fingerprint_sha256(&k2);
+        let b64_1 = STANDARD_NO_PAD.encode(&k1);
+        let b64_2 = STANDARD_NO_PAD.encode(&k2);
+
+        let t1 = std::thread::spawn(move || {
+            for _ in 0..8 {
+                KnownHostsStore::trust_and_save_atomic(&d1, "a.example:22", "ssh-ed25519", &fp1, &b64_1)
+                    .unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for _ in 0..8 {
+                KnownHostsStore::trust_and_save_atomic(&d2, "b.example:22", "ssh-ed25519", &fp2, &b64_2)
+                    .unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let reloaded = KnownHostsStore::load(&dir);
+        assert_eq!(reloaded.check("a.example:22", "ssh-ed25519", &k1), HostKeyCheck::Trusted);
+        assert_eq!(reloaded.check("b.example:22", "ssh-ed25519", &k2), HostKeyCheck::Trusted);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -6,7 +6,7 @@ use anyhow::{bail, Result};
 use chrono::Utc;
 use eframe::egui;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
@@ -21,6 +21,7 @@ const PROTOCOL_VERSION_DEFAULT: &str = "2025-03-26";
 const MAX_HTTP_HEADERS_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_AUDIT_ENTRIES: usize = 1000;
+const MAX_AUDIT_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 const APPROVAL_TIMEOUT_SECS: u64 = 60;
 const AGENT_IDLE_TTL_SECS: i64 = 15 * 60;
 
@@ -119,7 +120,7 @@ pub struct McpRuntimeState {
     data_dir: PathBuf,
     config: RwLock<McpConfig>,
     agents: Mutex<HashMap<String, ConnectedAgent>>,
-    revoked_sessions: Mutex<HashSet<String>>,
+    revoked_sessions: Mutex<HashMap<String, Option<Uuid>>>,
     sse_channels: Mutex<HashMap<String, mpsc::UnboundedSender<String>>>,
     audit_log: Mutex<VecDeque<McpAuditEntry>>,
     next_audit_id: AtomicU64,
@@ -138,7 +139,7 @@ impl McpRuntimeState {
             data_dir,
             config: RwLock::new(config),
             agents: Mutex::new(HashMap::new()),
-            revoked_sessions: Mutex::new(HashSet::new()),
+            revoked_sessions: Mutex::new(HashMap::new()),
             sse_channels: Mutex::new(HashMap::new()),
             audit_log: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES)),
             next_audit_id: AtomicU64::new(1),
@@ -197,11 +198,13 @@ impl McpRuntimeState {
     }
 
     pub fn disconnect_agent(&self, session_id: &str) {
+        let key_id = self
+            .agents
+            .lock()
+            .ok()
+            .and_then(|mut agents| agents.remove(session_id).map(|a| a.key_id));
         if let Ok(mut rev) = self.revoked_sessions.lock() {
-            rev.insert(session_id.to_owned());
-        }
-        if let Ok(mut agents) = self.agents.lock() {
-            agents.remove(session_id);
+            rev.insert(session_id.to_owned(), key_id);
         }
         if let Ok(mut sse) = self.sse_channels.lock() {
             sse.remove(session_id);
@@ -212,8 +215,8 @@ impl McpRuntimeState {
     pub fn disconnect_all_agents(&self) {
         if let Ok(mut agents) = self.agents.lock() {
             if let Ok(mut rev) = self.revoked_sessions.lock() {
-                for sid in agents.keys() {
-                    rev.insert(sid.clone());
+                for (sid, agent) in agents.iter() {
+                    rev.insert(sid.clone(), Some(agent.key_id));
                 }
             }
             agents.clear();
@@ -222,6 +225,12 @@ impl McpRuntimeState {
             sse.clear();
         }
         self.request_repaint();
+    }
+
+    pub fn clear_revoked_for_key(&self, key_id: Uuid) {
+        if let Ok(mut rev) = self.revoked_sessions.lock() {
+            rev.retain(|_, owner| *owner != Some(key_id));
+        }
     }
 
     pub fn has_pending_approval(&self) -> bool {
@@ -301,12 +310,12 @@ impl McpRuntimeState {
     fn is_session_revoked(&self, session_id: &str) -> bool {
         self.revoked_sessions
             .lock()
-            .map(|g| g.contains(session_id))
+            .map(|g| g.contains_key(session_id))
             .unwrap_or(false)
     }
 
     fn push_audit(&self, entry: McpAuditEntry) {
-        // Persist audit trail as JSONL so restarts do not erase history.
+        // Persist audit trail as JSONL so restarts do not erase history, rotating at 5 MB.
         let line = json!({
             "id": entry.id,
             "timestamp": entry.timestamp,
@@ -324,6 +333,12 @@ impl McpRuntimeState {
         });
         if let Ok(serialized) = serde_json::to_string(&line) {
             let log_path = self.data_dir.join("mcp_audit.jsonl");
+            if std::fs::metadata(&log_path)
+                .is_ok_and(|m| m.len() >= MAX_AUDIT_LOG_FILE_BYTES)
+            {
+                let rotated = self.data_dir.join("mcp_audit.jsonl.1");
+                let _ = std::fs::rename(&log_path, &rotated);
+            }
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -1566,7 +1581,7 @@ fn truncate_for_audit(s: &str, max_chars: usize) -> String {
         single
     } else {
         let mut out: String = single.chars().take(max_chars).collect();
-        out.push('…');
+        out.push_str("… [truncated]");
         out
     }
 }
@@ -1645,10 +1660,13 @@ async fn read_http_head(
     reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
 ) -> std::result::Result<Option<HttpHead>, (u16, &'static str)> {
     let mut req_line = String::new();
-    let n = reader
-        .read_line(&mut req_line)
-        .await
-        .map_err(|_| (400, "Bad Request"))?;
+    let n = {
+        let mut limited = reader.take((MAX_HTTP_HEADERS_BYTES + 1) as u64);
+        limited
+            .read_line(&mut req_line)
+            .await
+            .map_err(|_| (400, "Bad Request"))?
+    };
     if n == 0 {
         return Ok(None);
     }
@@ -1667,10 +1685,14 @@ async fn read_http_head(
     let mut headers = HashMap::new();
     loop {
         let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|_| (400, "Bad Request"))?;
+        let remaining = (MAX_HTTP_HEADERS_BYTES - total_bytes) + 1;
+        let read = {
+            let mut limited = reader.take(remaining as u64);
+            limited
+                .read_line(&mut line)
+                .await
+                .map_err(|_| (400, "Bad Request"))?
+        };
         if read == 0 {
             break;
         }

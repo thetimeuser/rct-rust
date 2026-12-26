@@ -1,4 +1,4 @@
-use crate::mcp_config::McpPermissions;
+use crate::mcp_config::{normalize_posix_path, McpPermissions};
 use crate::ssh::{
     connect_ssh_with_policy, join_remote_path, list_remote_dir, remove_dir_recursive,
     shell_quote_single, ConnectionParams, HostKeyPolicy, RemoteEntry, SshClientHandler,
@@ -175,11 +175,11 @@ impl McpSshPool {
             };
 
             let secs = timeout_secs.clamp(5, 300);
-            let wrapped_cmd = format!(
-                "if command -v timeout >/dev/null 2>&1; then exec timeout -k 2 {secs} sh -c {}; else exec sh -c {}; fi",
-                shell_quote_single(command),
-                shell_quote_single(command),
+            let q = shell_quote_single(command);
+            let inner = format!(
+                "SHELL_BIN=sh; command -v bash >/dev/null 2>&1 && SHELL_BIN=bash; if command -v timeout >/dev/null 2>&1; then exec timeout -k 2 {secs} \"$SHELL_BIN\" -c {q}; else exec \"$SHELL_BIN\" -c {q}; fi"
             );
+            let wrapped_cmd = format!("sh -c {}", shell_quote_single(&inner));
             if let Err(e) = ch.exec(true, wrapped_cmd).await {
                 if attempt == 0 {
                     last_err = Some(e.into());
@@ -253,6 +253,83 @@ impl McpSshPool {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("SSH execution failed")))
     }
 
+    async fn canonicalize_allowed_prefixes(
+        sftp: &SftpSession,
+        perms: &McpPermissions,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in &perms.allowed_paths {
+            let norm = normalize_posix_path(raw);
+            if norm.is_empty() {
+                continue;
+            }
+            match sftp.canonicalize(&norm).await {
+                Ok(c) if !c.is_empty() => out.push(normalize_posix_path(&c)),
+                _ => out.push(norm),
+            }
+        }
+        out
+    }
+
+    fn path_under_prefixes(target: &str, prefixes: &[String]) -> bool {
+        if prefixes.is_empty() {
+            return true;
+        }
+        let norm_target = normalize_posix_path(target);
+        prefixes.iter().any(|prefix| {
+            if prefix == "/" {
+                norm_target.starts_with('/')
+            } else if norm_target == *prefix {
+                true
+            } else {
+                norm_target.starts_with(&format!("{prefix}/"))
+            }
+        })
+    }
+
+    async fn resolve_path_no_follow(
+        sftp: &SftpSession,
+        raw_path: &str,
+        perms: &McpPermissions,
+    ) -> Result<String> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\\') {
+            bail!("Invalid path: {raw_path}");
+        }
+        if !perms.allowed_paths.is_empty() && !trimmed.starts_with('/') {
+            bail!("Permission denied: relative path not permitted when allowed_paths is set: {raw_path}");
+        }
+        let prefixes = Self::canonicalize_allowed_prefixes(sftp, perms).await;
+        let clean = trimmed.trim_end_matches('/');
+        if clean.is_empty() {
+            if !Self::path_under_prefixes("/", &prefixes) {
+                bail!("Permission denied: path outside allowed_paths: /");
+            }
+            return Ok("/".to_owned());
+        }
+        let (parent, leaf) = if clean.starts_with('/') {
+            match clean.rsplit_once('/') {
+                Some(("", l)) => ("/", l),
+                Some((p, l)) => (p, l),
+                None => ("/", clean),
+            }
+        } else {
+            match clean.rsplit_once('/') {
+                Some((p, l)) => (p, l),
+                None => (".", clean),
+            }
+        };
+        if leaf.is_empty() || leaf == "." || leaf == ".." {
+            bail!("Invalid leaf segment in path: {raw_path}");
+        }
+        let canon_parent = sftp.canonicalize(parent).await?;
+        let resolved = join_remote_path(&canon_parent, leaf);
+        if !Self::path_under_prefixes(&resolved, &prefixes) {
+            bail!("Permission denied: path outside allowed_paths: {resolved}");
+        }
+        Ok(resolved)
+    }
+
     async fn resolve_and_check_path(
         sftp: &SftpSession,
         raw_path: &str,
@@ -306,7 +383,8 @@ impl McpSshPool {
             Err(e) => return Err(e.into()),
         };
 
-        if !perms.is_path_allowed(&canonical) {
+        let prefixes = Self::canonicalize_allowed_prefixes(sftp, perms).await;
+        if !Self::path_under_prefixes(&canonical, &prefixes) {
             bail!("Permission denied: canonical path outside allowed_paths: {canonical}");
         }
         Ok(canonical)
@@ -338,7 +416,7 @@ impl McpSshPool {
     ) -> Result<SftpStatInfo> {
         let sftp = self.open_sftp(profile_id, params).await?;
         let res = async {
-            let resolved = Self::resolve_and_check_path(&sftp, path, perms, false).await?;
+            let resolved = Self::resolve_path_no_follow(&sftp, path, perms).await?;
             let m = sftp.symlink_metadata(&resolved).await?;
             Ok::<SftpStatInfo, anyhow::Error>(SftpStatInfo {
                 path: resolved,
@@ -450,11 +528,12 @@ impl McpSshPool {
                 && let Some((parent, _)) = resolved.rsplit_once('/')
                 && !parent.is_empty()
             {
+                let prefixes = Self::canonicalize_allowed_prefixes(&sftp, perms).await;
                 let mut cur = String::new();
                 for seg in parent.split('/').filter(|s| !s.is_empty()) {
                     cur.push('/');
                     cur.push_str(seg);
-                    if perms.is_path_allowed(&cur) {
+                    if Self::path_under_prefixes(&cur, &prefixes) {
                         let _ = sftp.create_dir(&cur).await;
                     }
                 }
@@ -481,12 +560,13 @@ impl McpSshPool {
         let sftp = self.open_sftp(profile_id, params).await?;
         let res = async {
             let resolved = Self::resolve_and_check_path(&sftp, path, perms, true).await?;
+            let prefixes = Self::canonicalize_allowed_prefixes(&sftp, perms).await;
             let mut cur = String::new();
             let mut last_err = None;
             for seg in resolved.split('/').filter(|s| !s.is_empty()) {
                 cur.push('/');
                 cur.push_str(seg);
-                if !perms.is_path_allowed(&cur) {
+                if !Self::path_under_prefixes(&cur, &prefixes) {
                     continue;
                 }
                 if let Err(e) = sftp.create_dir(&cur).await {
@@ -523,7 +603,7 @@ impl McpSshPool {
     ) -> Result<()> {
         let sftp = self.open_sftp(profile_id, params).await?;
         let res = async {
-            let resolved = Self::resolve_and_check_path(&sftp, path, perms, true).await?;
+            let resolved = Self::resolve_path_no_follow(&sftp, path, perms).await?;
             if resolved == "/" {
                 bail!("Refusing to delete filesystem root '/'");
             }
@@ -544,5 +624,361 @@ impl McpSshPool {
         .await;
         let _ = sftp.close().await;
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp_config::McpPreset;
+    use russh::keys::ssh_key::PrivateKey;
+    use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session};
+    use russh::{Channel, ChannelId};
+    use russh_sftp::protocol::{
+        Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode,
+    };
+    use tokio::net::TcpListener;
+
+    #[derive(Clone, Debug)]
+    enum FakeNode {
+        Dir,
+        File(Vec<u8>),
+        Symlink(String),
+    }
+
+    type NodeMap = Arc<std::sync::Mutex<HashMap<String, FakeNode>>>;
+
+    #[derive(Clone)]
+    struct SymlinkServer(NodeMap);
+    impl russh::server::Server for SymlinkServer {
+        type Handler = SymlinkHandler;
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self::Handler {
+            SymlinkHandler {
+                nodes: Arc::clone(&self.0),
+                channels: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            }
+        }
+    }
+    struct SymlinkHandler {
+        nodes: NodeMap,
+        channels: Arc<std::sync::Mutex<HashMap<ChannelId, Channel<Msg>>>>,
+    }
+    impl russh::server::Handler for SymlinkHandler {
+        type Error = anyhow::Error;
+        async fn auth_password(&mut self, _: &str, _: &str) -> Result<Auth, Self::Error> {
+            Ok(Auth::Accept)
+        }
+        async fn channel_open_session(
+            &mut self,
+            channel: Channel<Msg>,
+            reply: ChannelOpenHandle,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.channels.lock().unwrap().insert(channel.id(), channel);
+            reply.accept().await;
+            Ok(())
+        }
+        async fn subsystem_request(
+            &mut self,
+            channel_id: ChannelId,
+            name: &str,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            if name == "sftp" {
+                let ch = self.channels.lock().unwrap().remove(&channel_id).unwrap();
+                let sftp = SymlinkSftp {
+                    nodes: Arc::clone(&self.nodes),
+                    handles: HashMap::new(),
+                    dir_done: false,
+                    next: 1,
+                };
+                session.channel_success(channel_id)?;
+                russh_sftp::server::run(ch.into_stream(), sftp).await;
+            } else {
+                session.channel_failure(channel_id)?;
+            }
+            Ok(())
+        }
+    }
+    struct SymlinkSftp {
+        nodes: NodeMap,
+        handles: HashMap<Vec<u8>, String>,
+        dir_done: bool,
+        next: u32,
+    }
+    impl SymlinkSftp {
+        fn resolve_canon(nodes: &HashMap<String, FakeNode>, path: &str) -> Result<String, StatusCode> {
+            let mut cur = normalize_posix_path(path);
+            for _ in 0..8 {
+                if let Some(FakeNode::Symlink(target)) = nodes.get(&cur) {
+                    cur = normalize_posix_path(target);
+                    continue;
+                }
+                // Resolve symlinked parent prefixes (e.g. /var/www/app -> /srv/www/app)
+                let mut replaced = false;
+                for (k, v) in nodes {
+                    if let FakeNode::Symlink(target) = v
+                        && let Some(rest) = cur.strip_prefix(&format!("{k}/"))
+                    {
+                        cur = normalize_posix_path(&format!("{target}/{rest}"));
+                        replaced = true;
+                        break;
+                    }
+                }
+                if !replaced {
+                    break;
+                }
+            }
+            if nodes.contains_key(&cur) {
+                Ok(cur)
+            } else {
+                Err(StatusCode::NoSuchFile)
+            }
+        }
+        fn attrs_for(node: &FakeNode) -> FileAttributes {
+            let mut attrs = FileAttributes::empty();
+            match node {
+                FakeNode::Dir => {
+                    attrs.set_dir(true);
+                    attrs.permissions = Some(0o040755);
+                }
+                FakeNode::File(b) => {
+                    attrs.set_regular(true);
+                    attrs.size = Some(b.len() as u64);
+                    attrs.permissions = Some(0o100644);
+                }
+                FakeNode::Symlink(_) => {
+                    attrs.set_symlink(true);
+                    attrs.permissions = Some(0o120777);
+                }
+            }
+            attrs
+        }
+    }
+    impl russh_sftp::server::Handler for SymlinkSftp {
+        type Error = StatusCode;
+        fn unimplemented(&self) -> Self::Error {
+            StatusCode::OpUnsupported
+        }
+        async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+            let nodes = self.nodes.lock().unwrap();
+            let resolved = Self::resolve_canon(&nodes, &path)?;
+            Ok(Name {
+                id,
+                files: vec![File::dummy(resolved)],
+            })
+        }
+        async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+            let nodes = self.nodes.lock().unwrap();
+            let node = nodes.get(&path).ok_or(StatusCode::NoSuchFile)?;
+            Ok(Attrs {
+                id,
+                attrs: Self::attrs_for(node),
+            })
+        }
+        async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+            let nodes = self.nodes.lock().unwrap();
+            let resolved = Self::resolve_canon(&nodes, &path)?;
+            let node = nodes.get(&resolved).ok_or(StatusCode::NoSuchFile)?;
+            Ok(Attrs {
+                id,
+                attrs: Self::attrs_for(node),
+            })
+        }
+        async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+            self.dir_done = false;
+            Ok(Handle {
+                id,
+                handle: path.into(),
+            })
+        }
+        async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+            if self.dir_done {
+                return Err(StatusCode::Eof);
+            }
+            self.dir_done = true;
+            let nodes = self.nodes.lock().unwrap();
+            let h_str = String::from_utf8_lossy(handle.as_bytes());
+            let prefix = format!("{}/", h_str.trim_end_matches('/'));
+            let files = nodes
+                .iter()
+                .filter_map(|(k, v)| {
+                    let rest = k.strip_prefix(&prefix)?;
+                    if rest.contains('/') || rest.is_empty() {
+                        return None;
+                    }
+                    Some(File::new(rest.to_owned(), Self::attrs_for(v)))
+                })
+                .collect();
+            Ok(Name { id, files })
+        }
+        async fn open(
+            &mut self,
+            id: u32,
+            filename: String,
+            _pflags: OpenFlags,
+            _attrs: FileAttributes,
+        ) -> Result<Handle, Self::Error> {
+            let h = format!("h{}", self.next);
+            self.next += 1;
+            self.handles.insert(h.as_bytes().to_vec(), filename);
+            Ok(Handle {
+                id,
+                handle: h.into(),
+            })
+        }
+        async fn read(
+            &mut self,
+            id: u32,
+            handle: SftpHandle,
+            offset: u64,
+            len: u32,
+        ) -> Result<Data, Self::Error> {
+            let path = self.handles.get(handle.as_bytes()).ok_or(StatusCode::NoSuchFile)?;
+            let nodes = self.nodes.lock().unwrap();
+            let Some(FakeNode::File(bytes)) = nodes.get(path) else {
+                return Err(StatusCode::NoSuchFile);
+            };
+            let s = offset as usize;
+            if s >= bytes.len() {
+                return Err(StatusCode::Eof);
+            }
+            let e = (s + len as usize).min(bytes.len());
+            Ok(Data {
+                id,
+                data: bytes[s..e].to_vec(),
+            })
+        }
+        async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+            self.handles.remove(handle.as_bytes());
+            Ok(Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: "Ok".into(),
+                language_tag: "en".into(),
+            })
+        }
+        async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
+            self.nodes.lock().unwrap().remove(&filename);
+            Ok(Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: "Ok".into(),
+                language_tag: "en".into(),
+            })
+        }
+    }
+
+    fn spawn_symlink_server(nodes: NodeMap) -> (tokio::runtime::Runtime, u16, std::path::PathBuf) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let host_key = PrivateKey::from(
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7u8; 32]),
+        );
+        let host_pub = host_key.public_key().clone();
+        let port = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let mut cfg = russh::server::Config::default();
+            cfg.auth_rejection_time_initial = Some(Duration::from_millis(0));
+            cfg.keys = vec![host_key];
+            let mut server = SymlinkServer(nodes);
+            tokio::spawn(async move {
+                let _ = server.run_on_socket(Arc::new(cfg), &listener).await;
+            });
+            port
+        });
+        let kh_dir = std::env::temp_dir().join(format!("rct_kh_sym_{}", Uuid::new_v4().simple()));
+        let mut store = crate::known_hosts::KnownHostsStore::load(&kh_dir);
+        let alg = host_pub.algorithm().as_str().to_owned();
+        let blob = host_pub.to_bytes().unwrap();
+        let fp = crate::known_hosts::fingerprint_sha256(&blob);
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD_NO_PAD, &blob);
+        store
+            .trust_and_save(&format!("127.0.0.1:{port}"), &alg, &fp, &b64)
+            .unwrap();
+        (rt, port, kh_dir)
+    }
+
+    #[test]
+    fn sftp_delete_symlink_leaves_target_intact() {
+        let nodes: NodeMap = Arc::new(std::sync::Mutex::new(HashMap::from([
+            ("/srv".to_owned(), FakeNode::Dir),
+            ("/srv/real_data".to_owned(), FakeNode::Dir),
+            (
+                "/srv/real_data/keep.txt".to_owned(),
+                FakeNode::File(b"important".to_vec()),
+            ),
+            ("/srv/link_dir".to_owned(), FakeNode::Symlink("/srv/real_data".to_owned())),
+        ])));
+        let (rt, port, kh_dir) = spawn_symlink_server(Arc::clone(&nodes));
+        let pool = McpSshPool::new();
+        let params = ConnectionParams {
+            host: "127.0.0.1".into(),
+            port,
+            username: "root".into(),
+            password: "pw".into(),
+            known_hosts_dir: Some(kh_dir.clone()),
+        };
+        let perms = McpPermissions {
+            allow_sftp_delete: true,
+            allowed_paths: vec!["/srv".to_owned()],
+            ..McpPermissions::from_preset(McpPreset::FullAccess)
+        };
+
+        rt.block_on(pool.sftp_delete(Uuid::new_v4(), &params, "/srv/link_dir", &perms, true))
+            .unwrap();
+
+        let map = nodes.lock().unwrap();
+        assert!(!map.contains_key("/srv/link_dir"), "symlink itself must be removed");
+        assert!(map.contains_key("/srv/real_data"), "target dir must remain intact");
+        assert!(map.contains_key("/srv/real_data/keep.txt"), "target file must remain intact");
+        let _ = std::fs::remove_dir_all(&kh_dir);
+    }
+
+    #[test]
+    fn sftp_allowed_paths_canonicalizes_symlinked_prefix() {
+        let nodes: NodeMap = Arc::new(std::sync::Mutex::new(HashMap::from([
+            ("/srv".to_owned(), FakeNode::Dir),
+            ("/srv/www".to_owned(), FakeNode::Dir),
+            (
+                "/srv/www/index.html".to_owned(),
+                FakeNode::File(b"<h1>ok</h1>".to_vec()),
+            ),
+            ("/var".to_owned(), FakeNode::Dir),
+            ("/var/www".to_owned(), FakeNode::Symlink("/srv/www".to_owned())),
+        ])));
+        let (rt, port, kh_dir) = spawn_symlink_server(Arc::clone(&nodes));
+        let pool = McpSshPool::new();
+        let params = ConnectionParams {
+            host: "127.0.0.1".into(),
+            port,
+            username: "root".into(),
+            password: "pw".into(),
+            known_hosts_dir: Some(kh_dir.clone()),
+        };
+        let perms = McpPermissions {
+            allowed_paths: vec!["/var/www".to_owned()],
+            ..McpPermissions::from_preset(McpPreset::ReadOnly)
+        };
+
+        let (resolved_dir, entries) = rt
+            .block_on(pool.sftp_list(Uuid::new_v4(), &params, "/var/www", &perms))
+            .unwrap();
+        assert_eq!(resolved_dir, "/srv/www");
+        assert!(entries.iter().any(|e| e.name == "index.html"));
+
+        let out = rt
+            .block_on(pool.sftp_read(
+                Uuid::new_v4(),
+                &params,
+                "/var/www/index.html",
+                &perms,
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(out.content, "<h1>ok</h1>");
+        let _ = std::fs::remove_dir_all(&kh_dir);
     }
 }

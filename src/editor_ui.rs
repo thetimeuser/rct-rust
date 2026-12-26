@@ -316,6 +316,7 @@ pub struct EditorPaneState {
     pub find_text: String,
     pub replace_text: String,
     pub confirm_close_idx: Option<usize>,
+    pub confirm_reload_idx: Option<usize>,
     pub last_error: Option<String>,
 }
 
@@ -329,6 +330,7 @@ impl Default for EditorPaneState {
             find_text: String::new(),
             replace_text: String::new(),
             confirm_close_idx: None,
+            confirm_reload_idx: None,
             last_error: None,
         }
     }
@@ -336,7 +338,7 @@ impl Default for EditorPaneState {
 
 impl EditorPaneState {
     pub fn has_open_modal(&self) -> bool {
-        self.confirm_close_idx.is_some()
+        self.confirm_close_idx.is_some() || self.confirm_reload_idx.is_some()
     }
 
     /// Immediately opens or focuses a tab in loading state without waiting for SFTP read!
@@ -942,7 +944,7 @@ pub fn show_editor_pane(
     }
     if reload_clicked && connected {
         if state.tabs[active_idx].is_dirty() {
-            state.confirm_close_idx = Some(active_idx);
+            state.confirm_reload_idx = Some(active_idx);
         } else {
             let path = state.tabs[active_idx].remote_path.clone();
             state.open_or_start_loading(path.clone(), true);
@@ -1295,6 +1297,47 @@ pub fn show_editor_pane(
         });
         if keep_open && !modal.should_close() {
             state.confirm_close_idx = Some(idx);
+        }
+    }
+
+    // ─── Confirm reload dirty tab modal ───────────────────────────────────────
+    if let Some(idx) = state.confirm_reload_idx.take()
+        && let Some((name, remote_path)) = state
+            .tabs
+            .get(idx)
+            .map(|t| (t.name.clone(), t.remote_path.clone()))
+    {
+        let mut keep_open = true;
+        let modal = egui::Modal::new(id_salt.with("editor_reload_dirty")).show(ui.ctx(), |ui| {
+            ui.set_min_width(340.0);
+            ui.heading("Несохранённые изменения");
+            ui.add_space(6.0);
+            ui.label(format!(
+                "Перезагрузить «{name}» с сервера и потерять локальные правки?"
+            ));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(theme::regular_button_sized("Отмена", Vec2::new(84.0, 28.0)))
+                    .clicked()
+                {
+                    keep_open = false;
+                }
+                if ui
+                    .add(theme::danger_button_sized(
+                        "Перезагрузить",
+                        Vec2::new(0.0, 28.0),
+                    ))
+                    .clicked()
+                {
+                    state.open_or_start_loading(remote_path.clone(), true);
+                    let _ = sftp_tx.send(SftpCommand::ReadTextFile { remote_path });
+                    keep_open = false;
+                }
+            });
+        });
+        if keep_open && !modal.should_close() {
+            state.confirm_reload_idx = Some(idx);
         }
     }
 }

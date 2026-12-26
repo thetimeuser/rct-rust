@@ -1021,12 +1021,15 @@ fn show_keys_tab(
         k.enabled = !k.enabled;
         if !k.enabled {
             runtime_state.disconnect_all_for_key(id);
+        } else {
+            runtime_state.clear_revoked_for_key(id);
         }
         *action = McpUiAction::SaveConfig;
     }
     if let Some(id) = rotate_id {
         match config.rotate_key(store.vault(), id) {
             Ok(new_raw) => {
+                runtime_state.clear_revoked_for_key(id);
                 runtime_state.disconnect_all_for_key(id);
                 ui.ctx().copy_text(new_raw.clone());
                 ui_state.revealed_key = Some((id, new_raw));
@@ -1184,6 +1187,10 @@ fn show_agents_tab(ui: &mut egui::Ui, runtime_state: &McpRuntimeState, lang: Lan
                                 .stroke(Stroke::new(1.0, theme::palette().accent_red_border))
                                 .corner_radius(CornerRadius::same(6)),
                             )
+                            .on_hover_text(lang.t(
+                                "Закрывает текущую сессию. Чтобы запретить переподключение, отключите или перевыпустите ключ.",
+                                "Closes the current session. Disable or rotate the key to block reconnections.",
+                            ))
                             .clicked()
                         {
                             disconnect_sid = Some(a.session_id.clone());

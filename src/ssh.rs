@@ -167,6 +167,11 @@ pub enum SessionEvent {
         message: String,
     },
     VerifyHostKey(HostKeyPrompt),
+    HostKeyMismatch {
+        host_port: String,
+        expected_fp: String,
+        actual_fp: String,
+    },
     PreviewProgress {
         remote_path: String,
         done_bytes: u64,
@@ -217,11 +222,34 @@ impl SessionHandle {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct HostKeyMismatchError {
+    pub host_port: String,
+    pub expected_fp: String,
+    pub actual_fp: String,
+}
+
+impl std::fmt::Display for HostKeyMismatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Ключ сервера {} изменился. Подключение отменено в целях безопасности.\nОжидаемый отпечаток: {}\nПолученный отпечаток: {}",
+            self.host_port, self.expected_fp, self.actual_fp
+        )
+    }
+}
+
+impl std::error::Error for HostKeyMismatchError {}
+
+type RejectReasonSlot = Arc<Mutex<Option<String>>>;
+type MismatchInfoSlot = Arc<Mutex<Option<HostKeyMismatchError>>>;
+
 pub(crate) struct SshClientHandler {
     host_port: String,
     known_hosts_dir: Option<PathBuf>,
     policy: HostKeyPolicy,
-    reject_reason: Arc<Mutex<Option<String>>>,
+    reject_reason: RejectReasonSlot,
+    mismatch_info: MismatchInfoSlot,
 }
 
 impl SshClientHandler {
@@ -229,16 +257,19 @@ impl SshClientHandler {
         host_port: String,
         known_hosts_dir: Option<PathBuf>,
         policy: HostKeyPolicy,
-    ) -> (Self, Arc<Mutex<Option<String>>>) {
+    ) -> (Self, RejectReasonSlot, MismatchInfoSlot) {
         let reject_reason = Arc::new(Mutex::new(None));
+        let mismatch_info = Arc::new(Mutex::new(None));
         (
             Self {
                 host_port,
                 known_hosts_dir,
                 policy,
                 reject_reason: Arc::clone(&reject_reason),
+                mismatch_info: Arc::clone(&mismatch_info),
             },
             reject_reason,
+            mismatch_info,
         )
     }
 }
@@ -275,7 +306,7 @@ impl client::Handler for SshClientHandler {
         };
 
         let (alg, blob) = server_key_parts(server_public_key);
-        let mut store = crate::known_hosts::KnownHostsStore::load(dir);
+        let store = crate::known_hosts::KnownHostsStore::load(dir);
         match store.check(&self.host_port, &alg, &blob) {
             crate::known_hosts::HostKeyCheck::Trusted => Ok(true),
             crate::known_hosts::HostKeyCheck::Mismatch {
@@ -284,10 +315,16 @@ impl client::Handler for SshClientHandler {
                 actual_fp,
                 algorithm: _,
             } => {
+                let err = HostKeyMismatchError {
+                    host_port,
+                    expected_fp,
+                    actual_fp,
+                };
                 if let Ok(mut r) = self.reject_reason.lock() {
-                    *r = Some(format!(
-                        "Ключ сервера {host_port} изменился. Подключение отменено в целях безопасности.\nОжидаемый отпечаток: {expected_fp}\nПолученный отпечаток: {actual_fp}"
-                    ));
+                    *r = Some(err.to_string());
+                }
+                if let Ok(mut m) = self.mismatch_info.lock() {
+                    *m = Some(err);
                 }
                 Ok(false)
             }
@@ -322,7 +359,20 @@ impl client::Handler for SshClientHandler {
                         .and_then(|r| r.ok())
                         .unwrap_or(false);
                     if accepted {
-                        let _ = store.trust_and_save(&host_port, &algorithm, &fingerprint, &key_base64);
+                        if let Err(e) = crate::known_hosts::KnownHostsStore::trust_and_save_atomic(
+                            dir,
+                            &host_port,
+                            &algorithm,
+                            &fingerprint,
+                            &key_base64,
+                        ) {
+                            if let Ok(mut r) = self.reject_reason.lock() {
+                                *r = Some(format!(
+                                    "Не удалось сохранить ключ сервера {host_port}: {e}"
+                                ));
+                            }
+                            return Ok(false);
+                        }
                         Ok(true)
                     } else {
                         if let Ok(mut r) = self.reject_reason.lock() {
@@ -346,26 +396,53 @@ pub(crate) async fn connect_ssh_with_policy(
     config.keepalive_max = 3;
     let config = Arc::new(config);
 
+    let handshake_timeout = match &policy {
+        HostKeyPolicy::Interactive(_) => Duration::from_secs(125),
+        HostKeyPolicy::StrictKnownOnly => Duration::from_secs(20),
+    };
     let host_port = crate::known_hosts::normalize_host_port(&params.host, params.port);
-    let (handler, reject_reason) =
+    let (handler, reject_reason, mismatch_info) =
         SshClientHandler::new(host_port, params.known_hosts_dir.clone(), policy);
 
     let addr = (params.host.as_str(), params.port);
+    let tcp = match tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::net::TcpStream::connect(addr),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            anyhow::bail!("Ошибка подключения к {}:{}: {e}", params.host, params.port);
+        }
+        Err(_) => {
+            anyhow::bail!("Таймаут подключения к {}:{} (15 сек)", params.host, params.port);
+        }
+    };
+
     let mut handle = match tokio::time::timeout(
-        Duration::from_secs(120),
-        client::connect(config, addr, handler),
+        handshake_timeout,
+        client::connect_stream(config, tcp, handler),
     )
     .await
     {
         Ok(Ok(h)) => h,
         Ok(Err(e)) => {
+            if let Some(m) = mismatch_info.lock().ok().and_then(|mut g| g.take()) {
+                return Err(anyhow::Error::new(m));
+            }
             if let Some(reason) = reject_reason.lock().ok().and_then(|mut g| g.take()) {
                 anyhow::bail!("{reason}");
             }
             anyhow::bail!("Ошибка подключения к {}:{}: {e}", params.host, params.port);
         }
         Err(_) => {
-            anyhow::bail!("Таймаут подключения к {}:{} (120 сек)", params.host, params.port);
+            anyhow::bail!(
+                "Таймаут рукопожатия с {}:{} ({} сек)",
+                params.host,
+                params.port,
+                handshake_timeout.as_secs()
+            );
         }
     };
 
@@ -444,6 +521,13 @@ async fn run_session(
     let handle = match connect_ssh_with_policy(&params, HostKeyPolicy::Interactive(prompt_tx)).await {
         Ok(h) => Arc::new(h),
         Err(e) => {
+            if let Some(m) = e.downcast_ref::<HostKeyMismatchError>() {
+                emit(SessionEvent::HostKeyMismatch {
+                    host_port: m.host_port.clone(),
+                    expected_fp: m.expected_fp.clone(),
+                    actual_fp: m.actual_fp.clone(),
+                });
+            }
             emit(SessionEvent::ConnectError(e.to_string()));
             return;
         }
@@ -768,36 +852,7 @@ async fn run_session(
                     let ctx_bg = egui_ctx.clone();
                     let current_snapshot = current_dir.clone();
                     tokio::spawn(async move {
-                        match async {
-                            let parent = parent_remote_path(&remote_path);
-                            let tmp_remote = join_remote_path(
-                                &parent,
-                                &format!(".rct_edit_{}.tmp", uuid::Uuid::new_v4().simple()),
-                            );
-                            let write_tmp = async {
-                                let mut f = sftp_bg.create(&tmp_remote).await?;
-                                f.write_all(&bytes).await?;
-                                f.flush().await?;
-                                f.shutdown().await?;
-                                Ok::<(), anyhow::Error>(())
-                            }
-                            .await;
-                            if write_tmp.is_ok() {
-                                if sftp_bg.rename(&tmp_remote, &remote_path).await.is_ok() {
-                                    return Ok::<(), anyhow::Error>(());
-                                }
-                                let _ = sftp_bg.remove_file(&tmp_remote).await;
-                            } else {
-                                let _ = sftp_bg.remove_file(&tmp_remote).await;
-                            }
-                            let mut f = sftp_bg.create(&remote_path).await?;
-                            f.write_all(&bytes).await?;
-                            f.flush().await?;
-                            f.shutdown().await?;
-                            Ok::<(), anyhow::Error>(())
-                        }
-                        .await
-                        {
+                        match write_remote_text_atomic(&sftp_bg, &remote_path, &bytes).await {
                             Ok(()) => {
                                 let _ = tx_bg.send(SessionEvent::EditorFileSaved {
                                     remote_path: remote_path.clone(),
@@ -2235,6 +2290,68 @@ async fn archive_on_server(
     upload_res
 }
 
+pub(crate) async fn write_remote_text_atomic(
+    sftp: &SftpSession,
+    remote_path: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    // Resolve symlink target so we overwrite the target instead of replacing the link with a regular file.
+    let effective_path = match sftp.symlink_metadata(remote_path).await {
+        Ok(meta) if meta.file_type() == FileType::Symlink => sftp
+            .canonicalize(remote_path)
+            .await
+            .unwrap_or_else(|_| remote_path.to_owned()),
+        _ => remote_path.to_owned(),
+    };
+    let orig_perms = sftp
+        .metadata(&effective_path)
+        .await
+        .ok()
+        .and_then(|m| m.permissions);
+
+    let parent = parent_remote_path(&effective_path);
+    let tmp_remote = join_remote_path(
+        &parent,
+        &format!(".rct_edit_{}.tmp", uuid::Uuid::new_v4().simple()),
+    );
+    let write_tmp = async {
+        let mut f = sftp.create(&tmp_remote).await?;
+        f.write_all(bytes).await?;
+        f.flush().await?;
+        f.shutdown().await?;
+        if let Some(perms) = orig_perms {
+            let mut attrs = russh_sftp::protocol::FileAttributes::empty();
+            attrs.permissions = Some(perms);
+            let _ = sftp.set_metadata(&tmp_remote, attrs).await;
+        }
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+
+    if write_tmp.is_ok() {
+        if matches!(sftp.posix_rename(&tmp_remote, &effective_path).await, Ok(true)) {
+            return Ok(());
+        }
+        if sftp.rename(&tmp_remote, &effective_path).await.is_ok() {
+            return Ok(());
+        }
+        let _ = sftp.remove_file(&tmp_remote).await;
+    } else {
+        let _ = sftp.remove_file(&tmp_remote).await;
+    }
+
+    let mut f = sftp.create(&effective_path).await?;
+    f.write_all(bytes).await?;
+    f.flush().await?;
+    f.shutdown().await?;
+    if let Some(perms) = orig_perms {
+        let mut attrs = russh_sftp::protocol::FileAttributes::empty();
+        attrs.permissions = Some(perms);
+        let _ = sftp.set_metadata(&effective_path, attrs).await;
+    }
+    Ok(())
+}
+
 async fn extract_on_server(
     ssh: &client::Handle<SshClientHandler>,
     archive_path: &str,
@@ -2243,13 +2360,13 @@ async fn extract_on_server(
     let lower = archive_path.to_lowercase();
     let cmd = if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         format!(
-            "tar -xzf {} -C {}",
+            "tar -xzkf {} -C {}",
             shell_quote_single(archive_path),
             shell_quote_single(target_dir)
         )
     } else if lower.ends_with(".tar") {
         format!(
-            "tar -xf {} -C {}",
+            "tar -xkf {} -C {}",
             shell_quote_single(archive_path),
             shell_quote_single(target_dir)
         )
@@ -2815,6 +2932,272 @@ mod tests {
             !auth_attempted.load(Ordering::SeqCst),
             "password auth MUST NOT be attempted when host key mismatches"
         );
+        let _ = std::fs::remove_dir_all(&kh_dir);
+    }
+
+    #[test]
+    fn write_remote_text_atomic_preserves_permissions() {
+        use russh::keys::ssh_key::PrivateKey;
+        use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session};
+        use russh::{Channel, ChannelId};
+        use russh_sftp::protocol::{
+            Attrs, Data, FileAttributes, Handle, OpenFlags, SftpHandle, Status, StatusCode,
+        };
+        use std::collections::HashMap;
+        use tokio::net::TcpListener;
+
+        type FileMap = Arc<Mutex<HashMap<String, (Vec<u8>, u32)>>>;
+
+        #[derive(Clone)]
+        struct PermServer {
+            files: FileMap,
+        }
+        impl russh::server::Server for PermServer {
+            type Handler = PermHandler;
+            fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self::Handler {
+                PermHandler {
+                    files: Arc::clone(&self.files),
+                    channels: Arc::new(Mutex::new(HashMap::new())),
+                }
+            }
+        }
+        struct PermHandler {
+            files: FileMap,
+            channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
+        }
+        impl russh::server::Handler for PermHandler {
+            type Error = anyhow::Error;
+            async fn auth_password(&mut self, _: &str, _: &str) -> Result<Auth, Self::Error> {
+                Ok(Auth::Accept)
+            }
+            async fn channel_open_session(
+                &mut self,
+                channel: Channel<Msg>,
+                reply: ChannelOpenHandle,
+                _: &mut Session,
+            ) -> Result<(), Self::Error> {
+                self.channels.lock().unwrap().insert(channel.id(), channel);
+                reply.accept().await;
+                Ok(())
+            }
+            async fn subsystem_request(
+                &mut self,
+                channel_id: ChannelId,
+                name: &str,
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                if name == "sftp" {
+                    let ch = self.channels.lock().unwrap().remove(&channel_id).unwrap();
+                    let sftp = PermSftp {
+                        files: Arc::clone(&self.files),
+                        handles: HashMap::new(),
+                        next: 1,
+                    };
+                    session.channel_success(channel_id)?;
+                    russh_sftp::server::run(ch.into_stream(), sftp).await;
+                } else {
+                    session.channel_failure(channel_id)?;
+                }
+                Ok(())
+            }
+        }
+        struct PermSftp {
+            files: FileMap,
+            handles: HashMap<Vec<u8>, String>,
+            next: u32,
+        }
+        impl russh_sftp::server::Handler for PermSftp {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+            async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                self.stat(id, path).await
+            }
+            async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                let map = self.files.lock().unwrap();
+                let (bytes, mode) = map.get(&path).ok_or(StatusCode::NoSuchFile)?;
+                let mut attrs = FileAttributes::empty();
+                attrs.size = Some(bytes.len() as u64);
+                attrs.permissions = Some(*mode);
+                Ok(Attrs { id, attrs })
+            }
+            async fn setstat(
+                &mut self,
+                id: u32,
+                path: String,
+                attrs: FileAttributes,
+            ) -> Result<Status, Self::Error> {
+                let mut map = self.files.lock().unwrap();
+                let entry = map.get_mut(&path).ok_or(StatusCode::NoSuchFile)?;
+                if let Some(p) = attrs.permissions {
+                    entry.1 = p;
+                }
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: "Ok".into(),
+                    language_tag: "en".into(),
+                })
+            }
+            async fn open(
+                &mut self,
+                id: u32,
+                filename: String,
+                pflags: OpenFlags,
+                _attrs: FileAttributes,
+            ) -> Result<Handle, Self::Error> {
+                let h = format!("h{}", self.next);
+                self.next += 1;
+                if pflags.contains(OpenFlags::CREATE) {
+                    self.files
+                        .lock()
+                        .unwrap()
+                        .insert(filename.clone(), (Vec::new(), 0o100644));
+                }
+                self.handles.insert(h.as_bytes().to_vec(), filename);
+                Ok(Handle {
+                    id,
+                    handle: h.into(),
+                })
+            }
+            async fn write(
+                &mut self,
+                id: u32,
+                handle: SftpHandle,
+                _offset: u64,
+                data: Vec<u8>,
+            ) -> Result<Status, Self::Error> {
+                let path = self.handles.get(handle.as_bytes()).ok_or(StatusCode::NoSuchFile)?;
+                self.files
+                    .lock()
+                    .unwrap()
+                    .entry(path.clone())
+                    .or_insert_with(|| (Vec::new(), 0o100644))
+                    .0
+                    .extend_from_slice(&data);
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: "Ok".into(),
+                    language_tag: "en".into(),
+                })
+            }
+            async fn read(
+                &mut self,
+                id: u32,
+                handle: SftpHandle,
+                offset: u64,
+                len: u32,
+            ) -> Result<Data, Self::Error> {
+                let path = self.handles.get(handle.as_bytes()).ok_or(StatusCode::NoSuchFile)?;
+                let map = self.files.lock().unwrap();
+                let (bytes, _) = map.get(path).ok_or(StatusCode::NoSuchFile)?;
+                let s = offset as usize;
+                if s >= bytes.len() {
+                    return Err(StatusCode::Eof);
+                }
+                let e = (s + len as usize).min(bytes.len());
+                Ok(Data {
+                    id,
+                    data: bytes[s..e].to_vec(),
+                })
+            }
+            async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+                self.handles.remove(handle.as_bytes());
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: "Ok".into(),
+                    language_tag: "en".into(),
+                })
+            }
+            async fn rename(
+                &mut self,
+                id: u32,
+                oldpath: String,
+                newpath: String,
+            ) -> Result<Status, Self::Error> {
+                let mut map = self.files.lock().unwrap();
+                let entry = map.remove(&oldpath).ok_or(StatusCode::NoSuchFile)?;
+                map.insert(newpath, entry);
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: "Ok".into(),
+                    language_tag: "en".into(),
+                })
+            }
+            async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
+                self.files.lock().unwrap().remove(&filename);
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: "Ok".into(),
+                    language_tag: "en".into(),
+                })
+            }
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let files: FileMap = Arc::new(Mutex::new(HashMap::from([(
+            "/opt/run.sh".to_owned(),
+            (b"echo old\n".to_vec(), 0o100750),
+        )])));
+        let host_key = PrivateKey::from(
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[9u8; 32]),
+        );
+        let host_pub = host_key.public_key().clone();
+        let port = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let mut cfg = russh::server::Config::default();
+            cfg.auth_rejection_time_initial = Some(Duration::from_millis(0));
+            cfg.keys = vec![host_key];
+            let mut server = PermServer {
+                files: Arc::clone(&files),
+            };
+            tokio::spawn(async move {
+                let _ = server.run_on_socket(Arc::new(cfg), &listener).await;
+            });
+            port
+        });
+
+        let kh_dir = std::env::temp_dir().join(format!("rct_kh_perm_{}", uuid::Uuid::new_v4().simple()));
+        let mut store = crate::known_hosts::KnownHostsStore::load(&kh_dir);
+        let alg = host_pub.algorithm().as_str().to_owned();
+        let blob = host_pub.to_bytes().unwrap();
+        let fp = crate::known_hosts::fingerprint_sha256(&blob);
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD_NO_PAD, &blob);
+        store
+            .trust_and_save(&format!("127.0.0.1:{port}"), &alg, &fp, &b64)
+            .unwrap();
+
+        rt.block_on(async {
+            let handle = connect_ssh_with_policy(
+                &ConnectionParams {
+                    host: "127.0.0.1".into(),
+                    port,
+                    username: "root".into(),
+                    password: "secret".into(),
+                    known_hosts_dir: Some(kh_dir.clone()),
+                },
+                HostKeyPolicy::StrictKnownOnly,
+            )
+            .await
+            .unwrap();
+            let ch = handle.channel_open_session().await.unwrap();
+            ch.request_subsystem(true, "sftp").await.unwrap();
+            let sftp = SftpSession::new(ch.into_stream()).await.unwrap();
+            write_remote_text_atomic(&sftp, "/opt/run.sh", b"echo new\n")
+                .await
+                .unwrap();
+        });
+
+        let map = files.lock().unwrap();
+        let (content, mode) = map.get("/opt/run.sh").unwrap();
+        assert_eq!(content.as_slice(), b"echo new\n");
+        assert_eq!(*mode, 0o100750, "original executable permissions must be preserved");
         let _ = std::fs::remove_dir_all(&kh_dir);
     }
 }

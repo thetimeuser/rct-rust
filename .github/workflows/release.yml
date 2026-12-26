@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and upload (e.g. v0.3.1)"
+        description: "Release tag to build and upload (e.g. v0.3.2)"
         required: true
-        default: "v0.3.1"
+        default: "v0.3.2"
         type: string
       os:
         description: "Which platform(s) to build and publish"
@@ -256,6 +256,9 @@ jobs:
       - name: Merge SHA256SUMS.txt from all available platform uploads
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RES_WIN: ${{ needs.build-windows.result }}
+          RES_LINUX: ${{ needs.build-linux.result }}
+          RES_MACOS: ${{ needs.build-macos.result }}
         run: |
           TAG="${{ needs.create-release.outputs.tag }}"
           REPO="${{ github.repository }}"
@@ -288,5 +291,17 @@ jobs:
               gh release delete-asset "$TAG" -R "$REPO" "$part" --yes || true
             fi
           done
-          # Publish draft release once checksums are merged.
-          gh release edit "$TAG" -R "$REPO" --draft=false || true
+          # Publish draft release only when no platform build failed or was cancelled.
+          echo "Platform job results: windows=$RES_WIN linux=$RES_LINUX macos=$RES_MACOS"
+          ALL_OK=true
+          for r in "$RES_WIN" "$RES_LINUX" "$RES_MACOS"; do
+            if [ "$r" = "failure" ] || [ "$r" = "cancelled" ]; then
+              ALL_OK=false
+            fi
+          done
+          if [ "$ALL_OK" = "true" ]; then
+            gh release edit "$TAG" -R "$REPO" --draft=false
+          else
+            echo "::warning::Keeping release $TAG as draft because one or more platform builds failed/cancelled."
+            exit 1
+          fi

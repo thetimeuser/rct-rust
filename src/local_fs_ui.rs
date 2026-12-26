@@ -72,6 +72,7 @@ pub struct LocalFsState {
     refresh_rx: Option<std::sync::mpsc::Receiver<RefreshResult>>,
     refresh_seq: u64,
     initialized: bool,
+    last_ctx: Option<egui::Context>,
 }
 
 struct RefreshResult {
@@ -114,6 +115,7 @@ impl Default for LocalFsState {
             refresh_rx: None,
             refresh_seq: 0,
             initialized: false,
+            last_ctx: None,
         }
     }
 }
@@ -273,11 +275,13 @@ impl LocalFsState {
             self.selected_paths.clear();
             self.selection_anchor = None;
         }
-        self.start_refresh(false, None);
+        let ctx = self.last_ctx.clone();
+        self.start_refresh(false, ctx);
     }
 
     pub fn refresh(&mut self) {
-        self.start_refresh(true, None);
+        let ctx = self.last_ctx.clone();
+        self.start_refresh(true, ctx);
     }
 
     pub fn start_refresh(&mut self, include_drives: bool, ctx: Option<egui::Context>) {
@@ -640,6 +644,7 @@ pub fn show_local_fs_pane(
     in_app_drag_active: bool,
     lang: Language,
 ) -> Vec<LocalFsUiAction> {
+    state.last_ctx = Some(ui.ctx().clone());
     if !state.initialized {
         state.start_refresh(true, Some(ui.ctx().clone()));
     }

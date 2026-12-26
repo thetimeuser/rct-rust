@@ -74,6 +74,7 @@ enum InAppFileDrag {
 enum DirtyConfirmAction {
     CloseTab(Uuid),
     ReconnectTab(Uuid),
+    ApplyUpdate(PathBuf),
     ExitApp,
 }
 
@@ -84,6 +85,7 @@ struct ActiveSession {
     endpoint: String,
     subtitle: String,
     status: SessionStatus,
+    host_key_mismatch: Option<(String, String, String)>,
     split_ratio: f32,
     handle: SessionHandle,
     left_tab: LeftPanelTab,
@@ -112,10 +114,18 @@ impl ActiveSession {
             match ev {
                 SessionEvent::Connected { home_dir } => {
                     self.status = SessionStatus::Connected;
+                    self.host_key_mismatch = None;
                     self.sftp_state.current_path = home_dir.clone();
                     self.sftp_state.path_input = home_dir.clone();
                     self.sftp_state.begin_nav(home_dir);
                     self.term_state.request_focus = true;
+                }
+                SessionEvent::HostKeyMismatch {
+                    host_port,
+                    expected_fp,
+                    actual_fp,
+                } => {
+                    self.host_key_mismatch = Some((host_port, expected_fp, actual_fp));
                 }
                 SessionEvent::ConnectError(err) => {
                     self.status = SessionStatus::Error(err);
@@ -758,19 +768,21 @@ impl RctApp {
                     }
                 }
                 UpdateEvent::DownloadReady { path, .. } => {
-                    // Release all open media preview handles before relaunching
-                    for sess in &mut self.sessions {
-                        sess.media_state.release_all();
-                    }
-                    match updater::apply_update_and_relaunch(&self.install_mode, &path) {
-                        Ok(()) => {
-                            self.allow_real_exit = true;
-                            self.shutdown_fast();
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        Err(e) => {
-                            self.update_state = UpdateUiState::Error(e.to_string());
-                        }
+                    if self.has_any_dirty_editor() {
+                        self.hidden_in_tray = false;
+                        self.tray_anim = Some(TrayAnim::Showing {
+                            started: Instant::now(),
+                        });
+                        self.tray.restore_main_window();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
+                            self.tray.was_maximized(),
+                        ));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        self.confirm_dirty_action = Some(DirtyConfirmAction::ApplyUpdate(path));
+                        ctx.request_repaint();
+                    } else {
+                        self.apply_update_now(&path, ctx);
                     }
                 }
                 UpdateEvent::DownloadError(e) => {
@@ -818,6 +830,7 @@ impl RctApp {
             endpoint: profile.endpoint_label(),
             subtitle,
             status: SessionStatus::Connecting,
+            host_key_mismatch: None,
             split_ratio: 0.49,
             handle,
             left_tab: LeftPanelTab::Console,
@@ -2213,6 +2226,7 @@ impl RctApp {
         };
 
         let mut reconnect_req = false;
+        let mut reset_host_key_req: Option<String> = None;
         let mut edit_profile_req: Option<Uuid> = None;
         let mut open_settings_req = false;
         let outer_modal_open = self.profile_form.is_some()
@@ -2372,6 +2386,7 @@ impl RctApp {
                             }
                             SessionStatus::Error(err) => {
                                 let err_msg = err.clone();
+                                let mismatch_info = sess.host_key_mismatch.clone();
                                 let pid = sess.profile_id;
                                 egui::Frame::new()
                                     .fill(theme::accent_red_bg())
@@ -2384,15 +2399,48 @@ impl RctApp {
                                                 .color(Color32::from_rgb(254, 202, 202))
                                                 .strong(),
                                         );
+                                        if let Some((hp, old_fp, new_fp)) = &mismatch_info {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{}: {hp}\n{}: {old_fp}\n{}: {new_fp}",
+                                                    lang.t("Сервер", "Server"),
+                                                    lang.t("Сохранённый ключ", "Saved key"),
+                                                    lang.t("Новый ключ", "New key"),
+                                                ))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(theme::accent_amber()),
+                                            );
+                                        }
                                         ui.add_space(6.0);
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            if let Some((hp, _, _)) = &mismatch_info
+                                                && ui
+                                                    .add(theme::danger_button(lang.t(
+                                                        "Сбросить ключ и переподключиться",
+                                                        "Reset key & reconnect",
+                                                    )))
+                                                    .clicked()
+                                            {
+                                                reset_host_key_req = Some(hp.clone());
+                                            }
                                             if ui
-                                                .add(theme::primary_button("Переподключить"))
+                                                .add(theme::primary_button(lang.t(
+                                                    "Переподключить",
+                                                    "Reconnect",
+                                                )))
                                                 .clicked()
                                             {
                                                 reconnect_req = true;
                                             }
-                                            if ui.button("Редактировать профиль").clicked() {
+                                            if ui
+                                                .button(lang.t(
+                                                    "Редактировать профиль",
+                                                    "Edit profile",
+                                                ))
+                                                .clicked()
+                                            {
                                                 edit_profile_req = Some(pid);
                                             }
                                         });
@@ -2897,7 +2945,16 @@ impl RctApp {
         if open_settings_req {
             self.show_settings_modal = true;
         }
-        if reconnect_req {
+        if let Some(hp) = reset_host_key_req {
+            if let Some(dir) = self.store.data_dir() {
+                if let Err(e) = crate::known_hosts::KnownHostsStore::remove_host_atomic(dir, &hp) {
+                    self.store_error = Some(format!("Не удалось сбросить ключ сервера {hp}: {e}"));
+                } else {
+                    let ctx = ui.ctx().clone();
+                    self.reconnect_tab(tab_id, &ctx);
+                }
+            }
+        } else if reconnect_req {
             if self.session_has_dirty_editor(tab_id) {
                 self.confirm_dirty_action = Some(DirtyConfirmAction::ReconnectTab(tab_id));
             } else {
@@ -3665,6 +3722,7 @@ impl RctApp {
             match action {
                 DirtyConfirmAction::CloseTab(id) => self.close_tab(id),
                 DirtyConfirmAction::ReconnectTab(id) => self.reconnect_tab(id, &ctx),
+                DirtyConfirmAction::ApplyUpdate(path) => self.apply_update_now(&path, &ctx),
                 DirtyConfirmAction::ExitApp => {
                     self.allow_real_exit = true;
                     self.shutdown_fast();
@@ -3673,6 +3731,23 @@ impl RctApp {
             }
         } else if keep_open && !modal.should_close() {
             self.confirm_dirty_action = Some(action);
+        }
+    }
+
+    fn apply_update_now(&mut self, path: &std::path::Path, ctx: &egui::Context) {
+        // Release all open media preview handles before relaunching
+        for sess in &mut self.sessions {
+            sess.media_state.release_all();
+        }
+        match updater::apply_update_and_relaunch(&self.install_mode, path) {
+            Ok(()) => {
+                self.allow_real_exit = true;
+                self.shutdown_fast();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.update_state = UpdateUiState::Error(e.to_string());
+            }
         }
     }
 
@@ -3917,8 +3992,14 @@ impl eframe::App for RctApp {
                 crate::tray::TrayCommand::ExitApp => {
                     if self.has_any_dirty_editor() {
                         self.hidden_in_tray = false;
+                        self.tray_anim = Some(TrayAnim::Showing {
+                            started: Instant::now(),
+                        });
                         self.tray.restore_main_window();
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
+                            self.tray.was_maximized(),
+                        ));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                         self.confirm_dirty_action = Some(DirtyConfirmAction::ExitApp);
                         ctx.request_repaint();
@@ -3934,9 +4015,18 @@ impl eframe::App for RctApp {
 
         // Intercept Alt+F4 / OS close: minimize to tray only if tray icon is active
         if !self.bench_fps && ctx.input(|i| i.viewport().close_requested()) {
-            if self.allow_real_exit || self.tray.exit_requested() || !self.tray.is_active() {
+            if self.allow_real_exit || self.tray.exit_requested() {
                 self.shutdown_fast();
                 return;
+            } else if !self.tray.is_active() {
+                if self.has_any_dirty_editor() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.confirm_dirty_action = Some(DirtyConfirmAction::ExitApp);
+                    ctx.request_repaint();
+                } else {
+                    self.shutdown_fast();
+                    return;
+                }
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.hide_to_tray(&ctx);
@@ -3949,9 +4039,16 @@ impl eframe::App for RctApp {
         // Auto-restore window from tray if an MCP agent is waiting for manual command approval!
         if paused_hidden && self.mcp_state.has_pending_approval() {
             self.hidden_in_tray = false;
+            self.tray_anim = Some(TrayAnim::Showing {
+                started: Instant::now(),
+            });
             self.tray.restore_main_window();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
+                self.tray.was_maximized(),
+            ));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
             paused_hidden = false;
         }
 

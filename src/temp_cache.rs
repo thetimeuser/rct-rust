@@ -4,7 +4,27 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 pub fn base_cache_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
+            && !runtime_dir.is_empty()
+        {
+            let p = PathBuf::from(runtime_dir);
+            if p.is_dir() {
+                return p.join("rct_rust_preview");
+            }
+        }
+    }
     std::env::temp_dir().join("rct_rust_preview")
+}
+
+fn ensure_private_dir(path: &Path) {
+    let _ = std::fs::create_dir_all(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
 }
 
 #[cfg(windows)]
@@ -110,8 +130,9 @@ pub struct TempCache {
 impl TempCache {
     pub fn new() -> Self {
         let base = base_cache_dir();
+        ensure_private_dir(&base);
         let session_dir = base.join(format!("session_{}_{}", std::process::id(), Uuid::new_v4()));
-        let _ = std::fs::create_dir_all(&session_dir);
+        ensure_private_dir(&session_dir);
         Self {
             session_dir,
             entries: HashMap::new(),
@@ -127,7 +148,7 @@ impl TempCache {
         mtime: Option<u32>,
         permissions: &str,
     ) -> CacheLookup {
-        let _ = std::fs::create_dir_all(&self.session_dir);
+        ensure_private_dir(&self.session_dir);
         let key = format!("{profile_id}:{remote_path}");
         let mut h = crate::updater::Sha256Hasher::new();
         h.update(key.as_bytes());
