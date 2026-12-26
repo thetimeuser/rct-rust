@@ -6,10 +6,22 @@ use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::UnboundedSender;
 
-const DEFAULT_FG: Color32 = Color32::from_rgb(220, 227, 236);
-const DEFAULT_BG: Color32 = theme::BG_TERMINAL;
+const DEFAULT_FG_DARK: Color32 = Color32::from_rgb(220, 227, 236);
+const DEFAULT_FG_LIGHT: Color32 = Color32::from_rgb(15, 23, 42);
 const INNER_PAD: f32 = 10.0;
 const FOOTER_H: f32 = 31.0;
+
+fn default_fg() -> Color32 {
+    if theme::is_light() {
+        DEFAULT_FG_LIGHT
+    } else {
+        DEFAULT_FG_DARK
+    }
+}
+
+fn default_bg() -> Color32 {
+    theme::bg_terminal()
+}
 
 const ANSI_16: [Color32; 16] = [
     Color32::from_rgb(24, 28, 36),    // 0 black
@@ -30,13 +42,36 @@ const ANSI_16: [Color32; 16] = [
     Color32::from_rgb(240, 246, 252), // 15 bright white
 ];
 
+const ANSI_16_LIGHT: [Color32; 16] = [
+    Color32::from_rgb(30, 41, 59),   // 0 black
+    Color32::from_rgb(207, 34, 46),  // 1 red
+    Color32::from_rgb(26, 127, 55),  // 2 green
+    Color32::from_rgb(154, 103, 0),  // 3 yellow
+    Color32::from_rgb(9, 105, 218),  // 4 blue
+    Color32::from_rgb(130, 80, 223), // 5 magenta
+    Color32::from_rgb(27, 124, 131), // 6 cyan
+    Color32::from_rgb(71, 85, 105),  // 7 white
+    Color32::from_rgb(100, 116, 139),// 8 bright black
+    Color32::from_rgb(220, 38, 38),  // 9 bright red
+    Color32::from_rgb(22, 163, 74),  // 10 bright green
+    Color32::from_rgb(180, 83, 9),   // 11 bright yellow
+    Color32::from_rgb(37, 99, 235),  // 12 bright blue
+    Color32::from_rgb(124, 58, 237), // 13 bright magenta
+    Color32::from_rgb(14, 116, 144), // 14 bright cyan
+    Color32::from_rgb(15, 23, 42),   // 15 bright white
+];
+
 fn vt_color_to_egui(color: vt100::Color, fallback: Color32) -> Color32 {
     match color {
         vt100::Color::Default => fallback,
         vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
         vt100::Color::Idx(idx) => {
             if idx < 16 {
-                ANSI_16[idx as usize]
+                if theme::is_light() {
+                    ANSI_16_LIGHT[idx as usize]
+                } else {
+                    ANSI_16[idx as usize]
+                }
             } else if idx < 232 {
                 let n = idx - 16;
                 let r = n / 36;
@@ -214,8 +249,8 @@ pub fn show_terminal(
 
     // Header toolbar matching the modern two-line SSH Console card header (responsive wrap on narrow panes)
     egui::Frame::new()
-        .fill(theme::BG_SURFACE)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_surface())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .corner_radius(CornerRadius {
             nw: 10,
             ne: 10,
@@ -235,18 +270,18 @@ pub fn show_terminal(
                                 .monospace()
                                 .strong()
                                 .size(13.0)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         );
                         ui.label(
                             egui::RichText::new(lang.t("SSH Консоль", "SSH Console"))
                                 .strong()
                                 .size(13.5)
-                                .color(theme::TEXT_PRIMARY),
+                                .color(theme::text_primary()),
                         );
                         let size_text = format!("{}×{}", state.last_cols, state.last_rows);
                         egui::Frame::new()
-                            .fill(theme::BG_INPUT)
-                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                            .fill(theme::bg_input())
+                            .stroke(Stroke::new(1.0, theme::border_subtle()))
                             .corner_radius(CornerRadius::same(5))
                             .inner_margin(egui::Margin::symmetric(6, 1))
                             .show(ui, |ui| {
@@ -254,7 +289,7 @@ pub fn show_terminal(
                                     egui::RichText::new(size_text)
                                         .monospace()
                                         .size(11.0)
-                                        .color(theme::TEXT_MUTED),
+                                        .color(theme::text_muted()),
                                 );
                             });
 
@@ -262,7 +297,7 @@ pub fn show_terminal(
                             ui.label(
                                 egui::RichText::new(format!("• {hint}"))
                                     .size(11.5)
-                                    .color(theme::ACCENT_AMBER),
+                                    .color(theme::accent_amber()),
                             );
                         }
                     });
@@ -270,7 +305,7 @@ pub fn show_terminal(
                         egui::RichText::new(subtitle)
                             .monospace()
                             .size(11.5)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                 });
             };
@@ -431,7 +466,7 @@ pub fn show_terminal(
 
     // Measure monospace cell metrics
     let (char_w, row_h) = ui.fonts_mut(|f| {
-        let galley = f.layout_no_wrap("MMMMMMMMMM".to_owned(), font_id.clone(), DEFAULT_FG);
+        let galley = f.layout_no_wrap("MMMMMMMMMM".to_owned(), font_id.clone(), default_fg());
         let w = (galley.size().x / 10.0).max(6.0);
         let h = f.row_height(&font_id).max(12.0);
         (w, h)
@@ -548,9 +583,9 @@ pub fn show_terminal(
     let border_color = if has_focus {
         Color32::from_rgba_unmultiplied(59, 130, 246, 150)
     } else {
-        theme::BORDER_SUBTLE
+        theme::border_subtle()
     };
-    painter.rect_filled(rect, CornerRadius::ZERO, DEFAULT_BG);
+    painter.rect_filled(rect, CornerRadius::ZERO, default_bg());
     painter.rect_stroke(
         rect,
         CornerRadius::ZERO,
@@ -578,12 +613,12 @@ pub fn show_terminal(
             let mut run_start: u16 = 0;
             for c in 0..screen_cols.get() {
                 let bg = if let Some(cell) = screen.cell(r, c) {
-                    let mut fg = vt_color_to_egui(cell.fgcolor(), DEFAULT_FG);
-                    let mut bg = vt_color_to_egui(cell.bgcolor(), DEFAULT_BG);
+                    let mut fg = vt_color_to_egui(cell.fgcolor(), default_fg());
+                    let mut bg = vt_color_to_egui(cell.bgcolor(), default_bg());
                     if cell.inverse() {
                         std::mem::swap(&mut fg, &mut bg);
                     }
-                    if bg != DEFAULT_BG {
+                    if bg != default_bg() {
                         Some(bg)
                     } else {
                         None
@@ -624,8 +659,8 @@ pub fn show_terminal(
                 if text.is_empty() && !cell.underline() {
                     continue;
                 }
-                let mut fg = vt_color_to_egui(cell.fgcolor(), DEFAULT_FG);
-                let mut bg = vt_color_to_egui(cell.bgcolor(), DEFAULT_BG);
+                let mut fg = vt_color_to_egui(cell.fgcolor(), default_fg());
+                let mut bg = vt_color_to_egui(cell.bgcolor(), default_bg());
                 if cell.inverse() {
                     std::mem::swap(&mut fg, &mut bg);
                 }
@@ -684,15 +719,15 @@ pub fn show_terminal(
                 Align2::RIGHT_TOP,
                 badge,
                 FontId::proportional(11.5),
-                theme::ACCENT_AMBER,
+                theme::accent_amber(),
             );
         }
     }
 
     // SSH Console Footer bar matching design mockup
     egui::Frame::new()
-        .fill(theme::BG_SURFACE)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_surface())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .corner_radius(CornerRadius {
             nw: 0,
             ne: 0,
@@ -724,7 +759,7 @@ pub fn show_terminal(
                 ui.label(
                     egui::RichText::new(footer_text)
                         .size(11.0)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 );
             });
         });

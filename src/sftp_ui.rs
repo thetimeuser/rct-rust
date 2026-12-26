@@ -25,6 +25,31 @@ pub enum SftpUiAction {
     OpenInEditor(Vec<String>),
     OpenMediaPreview(RemoteEntry, MediaKind),
     StartOutboundDrag(OutboundDragRequest),
+    StartInAppDrag(Vec<(String, String, bool)>),
+    DownloadManyToLocalDir(Vec<(String, bool)>),
+}
+
+pub fn compute_marquee_selection(
+    marquee: Rect,
+    visible_viewport: Rect,
+    rows: &[(String, Rect)],
+    base: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut out = base.clone();
+    let clipped_marquee = marquee.intersect(visible_viewport);
+    if !clipped_marquee.is_positive() {
+        return out;
+    }
+    for (path, row_rect) in rows {
+        if !row_rect.intersects(visible_viewport) {
+            continue;
+        }
+        let vis_row = row_rect.intersect(visible_viewport);
+        if vis_row.intersects(clipped_marquee) {
+            out.insert(path.clone());
+        }
+    }
+    out
 }
 
 pub struct TransferStatus {
@@ -133,6 +158,11 @@ pub struct SftpPaneState {
     pub delete_targets: Option<Vec<(String, String, bool)>>,
     focus_modal_input: bool,
     drag_origin: Option<(String, Pos2)>,
+    marquee_origin: Option<Pos2>,
+    marquee_current: Option<Pos2>,
+    marquee_base: BTreeSet<String>,
+    marquee_active: bool,
+    suppress_next_click: bool,
 
     picker_rx: mpsc::Receiver<PickerResult>,
     picker_tx: mpsc::Sender<PickerResult>,
@@ -169,6 +199,11 @@ impl Default for SftpPaneState {
             delete_targets: None,
             focus_modal_input: false,
             drag_origin: None,
+            marquee_origin: None,
+            marquee_current: None,
+            marquee_base: BTreeSet::new(),
+            marquee_active: false,
+            suppress_next_click: false,
             picker_rx,
             picker_tx,
         }
@@ -444,6 +479,8 @@ pub fn show_sftp_pane(
     pty_tx: &UnboundedSender<PtyCommand>,
     connected: bool,
     has_top_tabs: bool,
+    local_files_visible: bool,
+    in_app_drag_active: bool,
     settings: &AppSettings,
     lang: Language,
 ) -> Vec<SftpUiAction> {
@@ -471,8 +508,8 @@ pub fn show_sftp_pane(
 
     // ─── Section 1: Header, Breadcrumbs & Path Bar ────────────────────────────
     egui::Frame::new()
-        .fill(theme::BG_SURFACE)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_surface())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .corner_radius(top_corners)
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -483,16 +520,16 @@ pub fn show_sftp_pane(
             // Row 1: Folder icon + "SFTP Файлы" + count pill | nav buttons (responsive wrap on narrow panes)
             let draw_sftp_title = |ui: &mut egui::Ui| {
                 let (fi_rect, _) = ui.allocate_exact_size(Vec2::new(15.0, 15.0), Sense::hover());
-                paint_folder_icon(&ui.painter_at(fi_rect), fi_rect, theme::TEXT_MUTED);
+                paint_folder_icon(&ui.painter_at(fi_rect), fi_rect, theme::text_muted());
                 ui.label(
                     egui::RichText::new(lang.t("SFTP Файлы", "SFTP Files"))
                         .strong()
                         .size(13.5)
-                        .color(theme::TEXT_PRIMARY),
+                        .color(theme::text_primary()),
                 );
                 egui::Frame::new()
-                    .fill(theme::BG_SURFACE_ALT)
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .fill(theme::bg_surface_alt())
+                    .stroke(Stroke::new(1.0, theme::border_subtle()))
                     .corner_radius(CornerRadius::same(5))
                     .inner_margin(egui::Margin::symmetric(6, 2))
                     .show(ui, |ui| {
@@ -500,7 +537,7 @@ pub fn show_sftp_pane(
                             egui::RichText::new(format!("{}", state.entries.len()))
                                 .monospace()
                                 .size(11.0)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         );
                     });
             };
@@ -572,16 +609,16 @@ pub fn show_sftp_pane(
 
             // Row 2: Unified Breadcrumbs / Editable Address Bar (like Explorer / VS Code)
             let addr_stroke = if state.editing_path {
-                Stroke::new(1.0, theme::ACCENT_BLUE)
+                Stroke::new(1.0, theme::accent_blue())
             } else {
-                Stroke::new(1.0, theme::BORDER_SUBTLE)
+                Stroke::new(1.0, theme::border_subtle())
             };
             if !state.editing_path {
                 let segments = split_breadcrumbs(&state.current_path);
                 let mut crumb_nav: Option<String> = None;
                 let mut enter_edit = false;
                 egui::Frame::new()
-                    .fill(theme::BG_INPUT)
+                    .fill(theme::bg_input())
                     .stroke(addr_stroke)
                     .corner_radius(CornerRadius::same(7))
                     .inner_margin(egui::Margin::symmetric(8, 3))
@@ -603,9 +640,9 @@ pub fn show_sftp_pane(
                                         for (idx, (label, full_path)) in segments.iter().enumerate() {
                                             let is_last = idx + 1 == segments.len();
                                             let color = if is_last {
-                                                theme::TEXT_PRIMARY
+                                                theme::text_primary()
                                             } else {
-                                                theme::ACCENT_BLUE_HOVER
+                                                theme::accent_blue_hover()
                                             };
                                             let btn = egui::Button::new(
                                                 egui::RichText::new(label)
@@ -621,7 +658,7 @@ pub fn show_sftp_pane(
                                                 ui.label(
                                                     egui::RichText::new("/")
                                                         .size(11.5)
-                                                        .color(theme::TEXT_MUTED),
+                                                        .color(theme::text_muted()),
                                                 );
                                             }
                                         }
@@ -732,8 +769,8 @@ pub fn show_sftp_pane(
     };
 
     egui::Frame::new()
-        .fill(theme::BG_SURFACE)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_surface())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
             let inner_w = (pane_w - 26.0).max(180.0);
@@ -792,6 +829,39 @@ pub fn show_sftp_pane(
                             .map(|e| (e.full_path.clone(), e.navigates_as_dir()))
                             .collect();
                         state.spawn_download_many_picker(items, ui.ctx().clone());
+                    }
+                }
+
+                if local_files_visible {
+                    let to_pc_label = if lang == Language::En {
+                        if sel_count > 1 {
+                            format!("← To PC ({sel_count})")
+                        } else {
+                            "← To PC".to_owned()
+                        }
+                    } else if sel_count > 1 {
+                        format!("← На ПК ({sel_count})")
+                    } else {
+                        "← На ПК".to_owned()
+                    };
+                    let to_pc_tip = if lang == Language::En {
+                        "Download selected items into the open local folder"
+                    } else {
+                        "Скачать выбранное прямо в открытую папку на этом устройстве"
+                    };
+                    if ui
+                        .add_enabled(
+                            connected && sel_count > 0,
+                            theme::regular_button_sized(&to_pc_label, Vec2::new(0.0, 28.0)),
+                        )
+                        .on_hover_text(to_pc_tip)
+                        .clicked()
+                    {
+                        let items = selected_entries
+                            .iter()
+                            .map(|e| (e.full_path.clone(), e.navigates_as_dir()))
+                            .collect();
+                        actions.push(SftpUiAction::DownloadManyToLocalDir(items));
                     }
                 }
 
@@ -1129,8 +1199,8 @@ pub fn show_sftp_pane(
     let mut request_table_focus = false;
 
     let table_resp = egui::Frame::new()
-        .fill(theme::BG_TERMINAL)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_terminal())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .inner_margin(egui::Margin::ZERO)
         .show(ui, |ui| {
             let table_w = (pane_w - 2.0).max(200.0);
@@ -1144,13 +1214,13 @@ pub fn show_sftp_pane(
             // Column headers
             let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(table_w, 26.0), Sense::hover());
             let hdr_painter = ui.painter_at(hdr_rect);
-            hdr_painter.rect_filled(hdr_rect, 0.0, theme::BG_SURFACE);
+            hdr_painter.rect_filled(hdr_rect, 0.0, theme::bg_surface());
             hdr_painter.line_segment(
                 [
                     Pos2::new(hdr_rect.min.x, hdr_rect.max.y - 0.5),
                     Pos2::new(hdr_rect.max.x, hdr_rect.max.y - 0.5),
                 ],
-                Stroke::new(1.0, theme::BORDER_SUBTLE),
+                Stroke::new(1.0, theme::border_subtle()),
             );
 
             let hdr_font = FontId::proportional(11.5);
@@ -1175,10 +1245,10 @@ pub fn show_sftp_pane(
             let size_hdr_resp = ui.interact(size_hdr_rect, id_salt.with("hdr_size"), Sense::click());
 
             if name_hdr_resp.hovered() {
-                hdr_painter.rect_filled(name_hdr_rect, 0.0, Color32::from_rgb(28, 36, 48));
+                hdr_painter.rect_filled(name_hdr_rect, 0.0, theme::palette().bg_table_header_hover);
             }
             if size_hdr_resp.hovered() {
-                hdr_painter.rect_filled(size_hdr_rect, 0.0, Color32::from_rgb(28, 36, 48));
+                hdr_painter.rect_filled(size_hdr_rect, 0.0, theme::palette().bg_table_header_hover);
             }
 
             hdr_painter.text(
@@ -1187,9 +1257,9 @@ pub fn show_sftp_pane(
                 format!("Имя{}", sort_arrow(SortColumn::Name)),
                 hdr_font.clone(),
                 if state.sort_col == SortColumn::Name {
-                    theme::TEXT_PRIMARY
+                    theme::text_primary()
                 } else {
-                    theme::TEXT_MUTED
+                    theme::text_muted()
                 },
             );
             hdr_painter.text(
@@ -1198,9 +1268,9 @@ pub fn show_sftp_pane(
                 format!("Размер{}", sort_arrow(SortColumn::Size)),
                 hdr_font.clone(),
                 if state.sort_col == SortColumn::Size {
-                    theme::TEXT_PRIMARY
+                    theme::text_primary()
                 } else {
-                    theme::TEXT_MUTED
+                    theme::text_muted()
                 },
             );
             if cols.perms_w > 0.0 {
@@ -1213,7 +1283,7 @@ pub fn show_sftp_pane(
                     Align2::LEFT_CENTER,
                     "Права",
                     hdr_font.clone(),
-                    theme::TEXT_MUTED,
+                    theme::text_muted(),
                 );
             }
             if cols.mtime_w > 0.0 {
@@ -1224,7 +1294,7 @@ pub fn show_sftp_pane(
                 let mtime_hdr_resp =
                     ui.interact(mtime_hdr_rect, id_salt.with("hdr_mtime"), Sense::click());
                 if mtime_hdr_resp.hovered() {
-                    hdr_painter.rect_filled(mtime_hdr_rect, 0.0, Color32::from_rgb(28, 36, 48));
+                    hdr_painter.rect_filled(mtime_hdr_rect, 0.0, theme::palette().bg_table_header_hover);
                 }
                 hdr_painter.text(
                     Pos2::new(mtime_hdr_rect.min.x + 6.0, mtime_hdr_rect.center().y),
@@ -1232,9 +1302,9 @@ pub fn show_sftp_pane(
                     format!("Изменён{}", sort_arrow(SortColumn::Modified)),
                     hdr_font,
                     if state.sort_col == SortColumn::Modified {
-                        theme::TEXT_PRIMARY
+                        theme::text_primary()
                     } else {
-                        theme::TEXT_MUTED
+                        theme::text_muted()
                     },
                 );
                 if mtime_hdr_resp.clicked() {
@@ -1255,11 +1325,34 @@ pub fn show_sftp_pane(
             let name_font = FontId::proportional(13.0);
             let mono_font = FontId::monospace(11.5);
             let click_mods = ui.input(|i| i.modifiers);
+            let table_viewport_rect = ui.available_rect_before_wrap();
+            let table_viewport_rect = Rect::from_min_size(
+                table_viewport_rect.min,
+                Vec2::new(table_viewport_rect.width().max(1.0), scroll_h),
+            );
+            let table_content_rect = Rect::from_min_max(
+                table_viewport_rect.min,
+                Pos2::new(
+                    (table_viewport_rect.max.x - 14.0).max(table_viewport_rect.min.x),
+                    table_viewport_rect.max.y,
+                ),
+            );
+            let mut row_rects: Vec<(String, Rect)> = Vec::with_capacity(visible_entries.len());
+            let mut row_clicked_on: Option<(usize, String)> = None;
+            let was_marquee_active = state.marquee_active;
+            if !was_marquee_active && !ui.input(|i| i.pointer.primary_down()) {
+                state.suppress_next_click = false;
+            }
 
             egui::ScrollArea::vertical()
                 .id_salt(id_salt.with("sftp_scroll"))
                 .max_height(scroll_h)
                 .auto_shrink([false, false])
+                .scroll_source(egui::scroll_area::ScrollSource {
+                    scroll_bar: true,
+                    drag: egui::scroll_area::DragScroll::Never,
+                    mouse_wheel: true,
+                })
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
 
@@ -1271,7 +1364,7 @@ pub fn show_sftp_pane(
                             ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
                         let p = ui.painter_at(rrect);
                         if rresp.hovered() {
-                            p.rect_filled(rrect, 0.0, Color32::from_rgb(26, 35, 48));
+                            p.rect_filled(rrect, 0.0, theme::palette().bg_row_hover);
                         }
                         paint_folder_icon(
                             &p,
@@ -1279,14 +1372,14 @@ pub fn show_sftp_pane(
                                 Pos2::new(rrect.min.x + cols.icon_x, rrect.min.y),
                                 Vec2::new(cols.icon_w, row_h),
                             ),
-                            theme::ACCENT_BLUE_HOVER,
+                            theme::accent_blue_hover(),
                         );
                         p.text(
                             Pos2::new(rrect.min.x + cols.name_x + 6.0, rrect.center().y),
                             Align2::LEFT_CENTER,
                             "..",
                             name_font.clone(),
-                            theme::TEXT_PRIMARY,
+                            theme::text_primary(),
                         );
                         if rresp.clicked() {
                             request_table_focus = true;
@@ -1300,6 +1393,7 @@ pub fn show_sftp_pane(
                     for (entry_idx, entry) in visible_entries.iter().enumerate() {
                         let (rrect, rresp) = ui
                             .allocate_exact_size(Vec2::new(row_w, row_h), Sense::click_and_drag());
+                        row_rects.push((entry.full_path.clone(), rrect));
                         let is_selected = state.selected_paths.contains(&entry.full_path);
                         let p = ui.painter_at(rrect);
 
@@ -1308,17 +1402,17 @@ pub fn show_sftp_pane(
                             p.rect_filled(
                                 rrect,
                                 0.0,
-                                Color32::from_rgba_unmultiplied(37, 99, 235, 72),
+                                theme::palette().bg_row_selected,
                             );
                             p.rect_filled(
                                 Rect::from_min_size(rrect.min, Vec2::new(3.0, row_h)),
                                 0.0,
-                                theme::ACCENT_BLUE_HOVER,
+                                theme::accent_blue_hover(),
                             );
                         } else if rresp.hovered() {
-                            p.rect_filled(rrect, 0.0, Color32::from_rgb(24, 33, 46));
+                            p.rect_filled(rrect, 0.0, theme::palette().bg_row_hover);
                         } else if visual_row % 2 == 1 {
-                            p.rect_filled(rrect, 0.0, Color32::from_rgb(11, 15, 22));
+                            p.rect_filled(rrect, 0.0, theme::palette().bg_row_alt);
                         }
 
                         let icon_rect = Rect::from_min_size(
@@ -1327,25 +1421,25 @@ pub fn show_sftp_pane(
                         );
                         if entry.navigates_as_dir() {
                             let icon_color = if entry.is_symlink {
-                                theme::ACCENT_AMBER
+                                theme::accent_amber()
                             } else {
-                                theme::ACCENT_BLUE_HOVER
+                                theme::accent_blue_hover()
                             };
                             paint_folder_icon(&p, icon_rect, icon_color);
                         } else if let Some(mk) = media_meta::classify_media_kind(&entry.name) {
                             match mk {
-                                MediaKind::Audio => paint_music_icon(&p, icon_rect, theme::ACCENT_PURPLE),
+                                MediaKind::Audio => paint_music_icon(&p, icon_rect, theme::accent_purple()),
                                 MediaKind::Video => paint_video_icon(&p, icon_rect, Color32::from_rgb(56, 189, 248)),
-                                MediaKind::Image => paint_image_icon(&p, icon_rect, theme::ACCENT_EMERALD),
+                                MediaKind::Image => paint_image_icon(&p, icon_rect, theme::accent_emerald()),
                             }
                         } else {
                             let is_exec = entry.permissions_str.contains('x');
                             let icon_color = if entry.is_symlink || is_archive_name(&entry.name) {
-                                theme::ACCENT_AMBER
+                                theme::accent_amber()
                             } else if is_exec {
-                                theme::ACCENT_EMERALD
+                                theme::accent_emerald()
                             } else {
-                                theme::TEXT_MUTED
+                                theme::text_muted()
                             };
                             paint_file_icon(&p, icon_rect, icon_color);
                         }
@@ -1355,13 +1449,13 @@ pub fn show_sftp_pane(
                             Vec2::new(cols.name_w, row_h),
                         );
                         let name_color = if is_selected {
-                            Color32::WHITE
+                            theme::palette().text_strong
                         } else if entry.navigates_as_dir() {
-                            Color32::from_rgb(147, 197, 253)
+                            theme::palette().text_dir_remote
                         } else if entry.is_symlink {
-                            theme::ACCENT_AMBER
+                            theme::accent_amber()
                         } else {
-                            theme::TEXT_PRIMARY
+                            theme::text_primary()
                         };
                         let name_clip = p.with_clip_rect(name_rect.shrink2(Vec2::new(4.0, 0.0)));
                         name_clip.text(
@@ -1387,9 +1481,9 @@ pub fn show_sftp_pane(
                             size_str,
                             mono_font.clone(),
                             if is_selected {
-                                Color32::from_rgb(191, 219, 254)
+                                theme::palette().text_selected_sub
                             } else {
-                                theme::TEXT_MUTED
+                                theme::text_muted()
                             },
                         );
 
@@ -1403,7 +1497,7 @@ pub fn show_sftp_pane(
                                 Align2::LEFT_CENTER,
                                 &entry.permissions_str,
                                 mono_font.clone(),
-                                theme::TEXT_MUTED,
+                                theme::text_muted(),
                             );
                         }
 
@@ -1417,18 +1511,13 @@ pub fn show_sftp_pane(
                                 Align2::LEFT_CENTER,
                                 format_mtime(entry.mtime),
                                 mono_font.clone(),
-                                theme::TEXT_MUTED,
+                                theme::text_muted(),
                             );
                         }
 
-                        // Interactions: multi-select click, right-click, double-click, outbound drag!
-                        if rresp.clicked() {
-                            state.apply_click_selection(
-                                &visible_paths,
-                                entry_idx,
-                                click_mods.ctrl,
-                                click_mods.shift,
-                            );
+                        // Interactions: multi-select click, right-click, double-click, drag (in-app or Win32 OLE)
+                        if rresp.clicked() && !state.suppress_next_click && !state.marquee_active {
+                            row_clicked_on = Some((entry_idx, entry.full_path.clone()));
                             request_table_focus = true;
                         }
                         if rresp.secondary_clicked() {
@@ -1437,35 +1526,55 @@ pub fn show_sftp_pane(
                             }
                             request_table_focus = true;
                         }
-                        if rresp.drag_started_by(egui::PointerButton::Primary)
+                        if !in_app_drag_active
+                            && !state.marquee_active
+                            && state.marquee_origin.is_none()
+                            && rresp.drag_started_by(egui::PointerButton::Primary)
+                            && state.selected_paths.contains(&entry.full_path)
                             && let Some(pos) = ui.input(|i| i.pointer.press_origin())
                         {
-                            if !state.selected_paths.contains(&entry.full_path) {
-                                state.apply_click_selection(&visible_paths, entry_idx, false, false);
-                            }
                             state.drag_origin = Some((entry.full_path.clone(), pos));
                         }
                         if connected
+                            && !in_app_drag_active
+                            && !state.marquee_active
                             && rresp.dragged_by(egui::PointerButton::Primary)
                             && let Some((ref drag_path, origin)) = state.drag_origin
                             && drag_path == &entry.full_path
                             && let Some(cur) = ui.input(|i| i.pointer.interact_pos())
-                            && cur.distance(origin) >= 16.0
+                            && cur.distance(origin) >= 10.0
                         {
                             state.drag_origin = None;
-                            let items: Vec<OutboundDragItem> = visible_entries
-                                .iter()
-                                .filter(|e| state.selected_paths.contains(&e.full_path))
-                                .map(|e| OutboundDragItem {
-                                    remote_path: e.full_path.clone(),
-                                    display_name: e.name.clone(),
-                                    is_dir: e.navigates_as_dir(),
-                                })
-                                .collect();
-                            if !items.is_empty() {
-                                actions.push(SftpUiAction::StartOutboundDrag(OutboundDragRequest {
-                                    items,
-                                }));
+                            if local_files_visible {
+                                let items: Vec<(String, String, bool)> = visible_entries
+                                    .iter()
+                                    .filter(|e| state.selected_paths.contains(&e.full_path))
+                                    .map(|e| {
+                                        (
+                                            e.full_path.clone(),
+                                            e.name.clone(),
+                                            e.navigates_as_dir(),
+                                        )
+                                    })
+                                    .collect();
+                                if !items.is_empty() {
+                                    actions.push(SftpUiAction::StartInAppDrag(items));
+                                }
+                            } else {
+                                let items: Vec<OutboundDragItem> = visible_entries
+                                    .iter()
+                                    .filter(|e| state.selected_paths.contains(&e.full_path))
+                                    .map(|e| OutboundDragItem {
+                                        remote_path: e.full_path.clone(),
+                                        display_name: e.name.clone(),
+                                        is_dir: e.navigates_as_dir(),
+                                    })
+                                    .collect();
+                                if !items.is_empty() {
+                                    actions.push(SftpUiAction::StartOutboundDrag(
+                                        OutboundDragRequest { items },
+                                    ));
+                                }
                             }
                         }
                         if rresp.double_clicked() && connected {
@@ -1694,11 +1803,123 @@ pub fn show_sftp_pane(
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 egui::RichText::new("Папка пуста или ничего не найдено")
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                             );
                         });
                     }
+
+                    // Keep empty area below rows interactive for marquee drag & empty-click deselection
+                    let rem_h = (table_viewport_rect.max.y - ui.cursor().min.y).max(0.0);
+                    if rem_h > 0.0 {
+                        ui.allocate_space(Vec2::new(row_w, rem_h));
+                    }
                 });
+
+            // Rubber-band marquee box selection (disambiguated from drag-and-drop on selected rows)
+            let (primary_pressed, primary_down, primary_released, press_origin, cur_pos) =
+                ui.input(|i| {
+                    (
+                        i.pointer.primary_pressed(),
+                        i.pointer.primary_down(),
+                        i.pointer.primary_released(),
+                        i.pointer.press_origin(),
+                        i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                    )
+                });
+
+            if !state.has_open_modal()
+                && !in_app_drag_active
+                && primary_pressed
+                && let Some(press_pos) = press_origin
+                && table_content_rect.contains(press_pos)
+            {
+                let hit_selected = row_rects.iter().any(|(path, r)| {
+                    r.intersects(table_viewport_rect)
+                        && r.intersect(table_viewport_rect).contains(press_pos)
+                        && state.selected_paths.contains(path)
+                });
+                if !hit_selected {
+                    state.drag_origin = None;
+                    state.marquee_origin = Some(press_pos);
+                    state.marquee_current = Some(press_pos);
+                    state.marquee_active = false;
+                    state.marquee_base = if click_mods.ctrl {
+                        state.selected_paths.clone()
+                    } else {
+                        BTreeSet::new()
+                    };
+                }
+            }
+
+            if let Some(origin) = state.marquee_origin {
+                if primary_down && !in_app_drag_active {
+                    let cur = cur_pos.unwrap_or(origin);
+                    let clamped_cur = table_viewport_rect.clamp(cur);
+                    state.marquee_current = Some(clamped_cur);
+                    if !state.marquee_active && cur.distance(origin) >= 5.0 {
+                        state.marquee_active = true;
+                        state.suppress_next_click = true;
+                        request_table_focus = true;
+                    }
+                    if state.marquee_active {
+                        let mrect = Rect::from_two_pos(
+                            table_viewport_rect.clamp(origin),
+                            clamped_cur,
+                        );
+                        state.selected_paths = compute_marquee_selection(
+                            mrect,
+                            table_viewport_rect,
+                            &row_rects,
+                            &state.marquee_base,
+                        );
+                        let mp = ui.painter_at(table_viewport_rect);
+                        mp.rect_filled(
+                            mrect,
+                            CornerRadius::same(2),
+                            Color32::from_rgba_unmultiplied(59, 130, 246, 46),
+                        );
+                        mp.rect_stroke(
+                            mrect,
+                            CornerRadius::same(2),
+                            Stroke::new(1.2, theme::accent_blue_hover()),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                } else if primary_released || !primary_down {
+                    if !state.marquee_active {
+                        let hit_any = row_rects.iter().any(|(_, r)| {
+                            r.intersects(table_viewport_rect)
+                                && r.intersect(table_viewport_rect).contains(origin)
+                        });
+                        if !hit_any && !click_mods.ctrl {
+                            state.selected_paths.clear();
+                            state.selection_anchor = None;
+                            state.selection_cursor = None;
+                        }
+                    } else {
+                        state.suppress_next_click = true;
+                    }
+                    state.marquee_origin = None;
+                    state.marquee_current = None;
+                    state.marquee_active = false;
+                    state.marquee_base.clear();
+                }
+            }
+
+            if let Some((entry_idx, _)) = row_clicked_on
+                && !state.suppress_next_click
+                && !state.marquee_active
+            {
+                state.apply_click_selection(
+                    &visible_paths,
+                    entry_idx,
+                    click_mods.ctrl,
+                    click_mods.shift,
+                );
+            }
+            if !primary_down && !primary_released {
+                state.suppress_next_click = false;
+            }
         })
         .response;
 
@@ -1749,7 +1970,7 @@ pub fn show_sftp_pane(
             p.rect_stroke(
                 table_resp.rect.shrink(4.0),
                 CornerRadius::same(8),
-                Stroke::new(2.0, theme::ACCENT_BLUE_HOVER),
+                Stroke::new(2.0, theme::accent_blue_hover()),
                 egui::StrokeKind::Inside,
             );
             p.text(
@@ -1757,7 +1978,7 @@ pub fn show_sftp_pane(
                 Align2::CENTER_CENTER,
                 "Отпустите файлы для загрузки на сервер",
                 FontId::proportional(15.0),
-                Color32::WHITE,
+                theme::palette().text_strong,
             );
         }
         if !dropped_files.is_empty() {
@@ -1821,8 +2042,8 @@ pub fn show_sftp_pane(
 
     // ─── Section 4: Bottom Status / Progress Bar Matching Mockup ──────────────
     egui::Frame::new()
-        .fill(theme::BG_TITLEBAR)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_titlebar())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .corner_radius(CornerRadius {
             nw: 0,
             ne: 0,
@@ -1860,13 +2081,13 @@ pub fn show_sftp_pane(
                 } else if let Some(ref err) = state.last_error {
                     ui.label(
                         egui::RichText::new(err)
-                            .color(theme::ACCENT_RED)
+                            .color(theme::accent_red())
                             .size(11.5),
                     );
                 } else if let Some(ref note) = state.last_notice {
                     ui.label(
                         egui::RichText::new(note)
-                            .color(theme::ACCENT_EMERALD)
+                            .color(theme::accent_emerald())
                             .size(11.5),
                     );
                 } else {
@@ -1898,7 +2119,7 @@ pub fn show_sftp_pane(
                     }
                     ui.label(
                         egui::RichText::new(parts.join("  •  "))
-                            .color(theme::TEXT_MUTED)
+                            .color(theme::text_muted())
                             .size(11.5),
                     );
                 }
@@ -1915,7 +2136,7 @@ pub fn show_sftp_pane(
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(format!("Внутри: {}", state.current_path))
-                    .color(theme::TEXT_MUTED)
+                    .color(theme::text_muted())
                     .size(12.0),
             );
             let resp = ui.add(
@@ -1966,7 +2187,7 @@ pub fn show_sftp_pane(
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(format!("Внутри: {}", state.current_path))
-                    .color(theme::TEXT_MUTED)
+                    .color(theme::text_muted())
                     .size(12.0),
             );
             let resp = ui.add(
@@ -2073,7 +2294,7 @@ pub fn show_sftp_pane(
                     egui::RichText::new(full_path)
                         .monospace()
                         .size(11.5)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 );
             } else {
                 ui.label(format!(
@@ -2086,14 +2307,14 @@ pub fn show_sftp_pane(
                         egui::RichText::new(format!("  {kind} {name}"))
                             .monospace()
                             .size(11.5)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                 }
                 if targets.len() > 6 {
                     ui.label(
                         egui::RichText::new(format!("  ...и ещё {}", targets.len() - 6))
                             .size(11.0)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                 }
             }
@@ -2126,7 +2347,7 @@ pub fn show_sftp_pane(
     actions
 }
 
-fn is_archive_name(name: &str) -> bool {
+pub(crate) fn is_archive_name(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.ends_with(".tar.gz")
         || lower.ends_with(".tgz")
@@ -2134,7 +2355,7 @@ fn is_archive_name(name: &str) -> bool {
         || lower.ends_with(".zip")
 }
 
-fn paint_folder_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+pub(crate) fn paint_folder_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let c = rect.center();
     let w = 14.0;
     let h = 11.0;
@@ -2158,7 +2379,7 @@ fn paint_folder_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     );
 }
 
-fn paint_file_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+pub(crate) fn paint_file_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let c = rect.center();
     let w = 10.5;
     let h = 13.0;
@@ -2183,7 +2404,7 @@ fn paint_file_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     }
 }
 
-fn paint_music_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+pub(crate) fn paint_music_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let c = rect.center();
     let s = Stroke::new(1.3, color);
     painter.circle_filled(Pos2::new(c.x - 2.8, c.y + 3.5), 2.1, color);
@@ -2193,7 +2414,7 @@ fn paint_music_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     painter.line_segment([Pos2::new(c.x - 1.0, c.y - 4.0), Pos2::new(c.x + 4.8, c.y - 5.0)], Stroke::new(1.8, color));
 }
 
-fn paint_video_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+pub(crate) fn paint_video_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let c = rect.center();
     let frame = Rect::from_center_size(c, Vec2::new(13.0, 10.0));
     painter.rect_stroke(frame, CornerRadius::same(2), Stroke::new(1.2, color), egui::StrokeKind::Inside);
@@ -2208,7 +2429,7 @@ fn paint_video_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     ));
 }
 
-fn paint_image_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+pub(crate) fn paint_image_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     let c = rect.center();
     let frame = Rect::from_center_size(c, Vec2::new(13.0, 10.5));
     painter.rect_stroke(frame, CornerRadius::same(2), Stroke::new(1.2, color), egui::StrokeKind::Inside);
@@ -2320,5 +2541,32 @@ mod tests {
         st.apply_click_selection(&paths, 4, true, false);
         assert!(st.selected_paths.contains("/f4"));
         assert_eq!(st.selected_paths.len(), 3);
+    }
+
+    #[test]
+    fn marquee_selection_intersects_and_respects_ctrl_base_and_viewport() {
+        let viewport = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(400.0, 120.0));
+        let rows = vec![
+            ("/a".into(), Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(400.0, 27.0))),
+            ("/b".into(), Rect::from_min_size(Pos2::new(0.0, 27.0), Vec2::new(400.0, 27.0))),
+            ("/c".into(), Rect::from_min_size(Pos2::new(0.0, 54.0), Vec2::new(400.0, 27.0))),
+            ("/offscreen".into(), Rect::from_min_size(Pos2::new(0.0, 200.0), Vec2::new(400.0, 27.0))),
+        ];
+        let marquee = Rect::from_two_pos(Pos2::new(10.0, 30.0), Pos2::new(200.0, 250.0));
+
+        let empty_base = BTreeSet::new();
+        let sel = compute_marquee_selection(marquee, viewport, &rows, &empty_base);
+        assert!(!sel.contains("/a"));
+        assert!(sel.contains("/b"));
+        assert!(sel.contains("/c"));
+        assert!(!sel.contains("/offscreen"));
+
+        let mut base = BTreeSet::new();
+        base.insert("/a".into());
+        let sel_ctrl = compute_marquee_selection(marquee, viewport, &rows, &base);
+        assert!(sel_ctrl.contains("/a"));
+        assert!(sel_ctrl.contains("/b"));
+        assert!(sel_ctrl.contains("/c"));
+        assert!(!sel_ctrl.contains("/offscreen"));
     }
 }

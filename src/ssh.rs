@@ -69,6 +69,10 @@ pub enum SftpCommand {
         local_path: PathBuf,
         remote_path: String,
     },
+    UploadMany {
+        items: Vec<(PathBuf, bool)>,
+        remote_parent_dir: String,
+    },
     Download {
         remote_path: String,
         local_path: PathBuf,
@@ -1075,6 +1079,95 @@ async fn run_session(
                         ctx_bg.request_repaint();
                     });
                 }
+                SftpCommand::UploadMany {
+                    items,
+                    remote_parent_dir,
+                } => {
+                    let sftp_bg = Arc::clone(&sftp);
+                    let tx_bg = event_tx.clone();
+                    let ctx_bg = egui_ctx.clone();
+                    tokio::spawn(async move {
+                        let parent_clone = remote_parent_dir.clone();
+                        let plan_res = tokio::task::spawn_blocking(move || {
+                            collect_local_upload_plan(&items, &parent_clone)
+                        })
+                        .await;
+                        let (dirs, files, total_bytes) = match plan_res {
+                            Ok(Ok(plan)) => plan,
+                            Ok(Err(e)) => {
+                                let _ = tx_bg.send(SessionEvent::SftpError(format!(
+                                    "Ошибка подготовки загрузки: {e}"
+                                )));
+                                ctx_bg.request_repaint();
+                                return;
+                            }
+                            Err(e) => {
+                                let _ = tx_bg.send(SessionEvent::SftpError(format!(
+                                    "Ошибка потока загрузки: {e}"
+                                )));
+                                ctx_bg.request_repaint();
+                                return;
+                            }
+                        };
+
+                        for dir in &dirs {
+                            let _ = sftp_bg.create_dir(dir).await;
+                        }
+
+                        let mut done_bytes = 0u64;
+                        let file_count = files.len();
+                        let mut err_msg: Option<String> = None;
+                        for (idx, (local_path, remote_path, _sz)) in files.iter().enumerate() {
+                            let fname = local_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| remote_path.clone());
+                            let label = if file_count > 1 {
+                                format!("Загрузка ({}/{}): {}", idx + 1, file_count, fname)
+                            } else {
+                                format!("Загрузка: {fname}")
+                            };
+                            if let Err(e) = upload_file_counted(
+                                &sftp_bg,
+                                local_path,
+                                remote_path,
+                                &label,
+                                &mut done_bytes,
+                                total_bytes,
+                                &tx_bg,
+                                &ctx_bg,
+                            )
+                            .await
+                            {
+                                err_msg = Some(format!("Ошибка загрузки {fname}: {e}"));
+                                break;
+                            }
+                        }
+
+                        match err_msg {
+                            None => {
+                                let msg = if file_count == 0 && !dirs.is_empty() {
+                                    format!("Создано папок: {}", dirs.len())
+                                } else {
+                                    format!("Загружено файлов: {file_count}")
+                                };
+                                let _ = tx_bg.send(SessionEvent::TransferFinished(msg));
+                                if let Ok((resolved, entries)) =
+                                    list_remote_dir(&sftp_bg, &remote_parent_dir).await
+                                {
+                                    let _ = tx_bg.send(SessionEvent::SftpDirLoaded {
+                                        path: resolved,
+                                        entries,
+                                    });
+                                }
+                            }
+                            Some(msg) => {
+                                let _ = tx_bg.send(SessionEvent::SftpError(msg));
+                            }
+                        }
+                        ctx_bg.request_repaint();
+                    });
+                }
                 SftpCommand::Download {
                     remote_path,
                     local_path,
@@ -1279,6 +1372,114 @@ async fn upload_file(
             label: label.to_owned(),
             done_bytes,
             total_bytes,
+        });
+        egui_ctx.request_repaint();
+    }
+    remote.flush().await?;
+    remote.shutdown().await?;
+    Ok(())
+}
+
+pub type LocalUploadPlan = (Vec<String>, Vec<(PathBuf, String, u64)>, u64);
+
+fn collect_local_dir_recursive(
+    local_dir: &Path,
+    remote_dir: &str,
+    dirs: &mut Vec<String>,
+    files: &mut Vec<(PathBuf, String, u64)>,
+    total_bytes: &mut u64,
+) -> std::result::Result<(), String> {
+    dirs.push(remote_dir.to_owned());
+    let read = std::fs::read_dir(local_dir)
+        .map_err(|e| format!("{}: {e}", local_dir.display()))?;
+    let mut entries: Vec<(String, PathBuf, bool, u64)> = Vec::new();
+    for item in read {
+        let entry = item.map_err(|e| format!("{}: {e}", local_dir.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "." || name == ".." {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        entries.push((name, path, ft.is_dir(), meta.len()));
+    }
+    entries.sort_by_key(|a| a.0.to_lowercase());
+    for (name, path, is_dir, len) in entries {
+        let child_remote = join_remote_path(remote_dir, &name);
+        if is_dir {
+            collect_local_dir_recursive(&path, &child_remote, dirs, files, total_bytes)?;
+        } else {
+            *total_bytes = total_bytes.saturating_add(len);
+            files.push((path, child_remote, len));
+        }
+    }
+    Ok(())
+}
+
+pub fn collect_local_upload_plan(
+    items: &[(PathBuf, bool)],
+    remote_parent_dir: &str,
+) -> std::result::Result<LocalUploadPlan, String> {
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut total_bytes = 0u64;
+
+    for (local_path, is_dir) in items {
+        let name = local_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| format!("Некорректный путь: {}", local_path.display()))?;
+        let remote_target = join_remote_path(remote_parent_dir, &name);
+        if *is_dir {
+            collect_local_dir_recursive(
+                local_path,
+                &remote_target,
+                &mut dirs,
+                &mut files,
+                &mut total_bytes,
+            )?;
+        } else {
+            let len = std::fs::metadata(local_path)
+                .map_err(|e| format!("{}: {e}", local_path.display()))?
+                .len();
+            total_bytes = total_bytes.saturating_add(len);
+            files.push((local_path.clone(), remote_target, len));
+        }
+    }
+    Ok((dirs, files, total_bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_file_counted(
+    sftp: &SftpSession,
+    local_path: &Path,
+    remote_path: &str,
+    label: &str,
+    done_bytes: &mut u64,
+    total_bytes: u64,
+    event_tx: &mpsc::Sender<SessionEvent>,
+    egui_ctx: &egui::Context,
+) -> Result<()> {
+    let mut local = tokio::fs::File::open(local_path).await?;
+    let mut remote = sftp.create(remote_path).await?;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+
+    loop {
+        let n = local.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        remote.write_all(&buf[..n]).await?;
+        *done_bytes = done_bytes.saturating_add(n as u64);
+        let _ = event_tx.send(SessionEvent::TransferProgress {
+            label: label.to_owned(),
+            done_bytes: *done_bytes,
+            total_bytes: total_bytes.max(*done_bytes),
         });
         egui_ctx.request_repaint();
     }
@@ -2208,5 +2409,33 @@ mod tests {
 
         let _ = session.pty_tx.send(PtyCommand::Disconnect);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn collect_local_upload_plan_orders_dirs_and_counts_bytes() {
+        let root = std::env::temp_dir().join(format!("rct_upplan_{}", uuid::Uuid::new_v4().simple()));
+        let sub = root.join("folder");
+        let nested = sub.join("nested");
+        let empty = sub.join("empty");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+
+        let top_file = root.join("root.txt");
+        let inner_file = nested.join("data.bin");
+        std::fs::write(&top_file, b"hello").unwrap();
+        std::fs::write(&inner_file, b"0123456789").unwrap();
+
+        let items = vec![(top_file.clone(), false), (sub.clone(), true)];
+        let (dirs, files, total_bytes) = collect_local_upload_plan(&items, "/srv/app").unwrap();
+
+        assert_eq!(total_bytes, 15);
+        assert_eq!(dirs[0], "/srv/app/folder");
+        assert!(dirs.contains(&"/srv/app/folder/empty".to_owned()));
+        assert!(dirs.contains(&"/srv/app/folder/nested".to_owned()));
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].1, "/srv/app/root.txt");
+        assert_eq!(files[1].1, "/srv/app/folder/nested/data.bin");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

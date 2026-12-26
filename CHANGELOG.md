@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.3.0] - 2026-12-26
+
+### English
+- **Light & Dark themes**: choose your look right inside Settings with live miniature preview cards. Text colors stay consistent regardless of your system theme.
+- **Local device file manager**: switch between the SSH console and **This Device** in the left pane to browse local drives, drag files and folders straight to or from the server, or transfer them in one click.
+- **Box selection**: hold the left mouse button and drag on empty space to select multiple files and folders at once (hold `Ctrl` to add to selection).
+- **Always-on system tray**: closing the window hides RCT to the tray so SSH sessions and MCP connections stay alive; right-click the tray icon to open or exit.
+- **Redesigned Windows installer**: modern two-column window with the real RCT app icon, RU/EN switch, live free disk space readout, and smooth step transitions.
+- **Smooth switching animations & 60+ FPS performance**: added crisp view/tab transitions, optimized snow rendering, and reduced idle CPU/GPU usage.
+- **Realistic New Year snow**: crystalline rotating snowflakes and light snow caps resting along main panels (toggleable in Settings).
+- **MCP cleanup**: fixed duplicate agent entries in the connected agents list.
+
+### Русский
+- **Светлая и тёмная темы**: переключатель с живыми карточками-превью прямо в «Настройках». Цвет шрифта больше не зависит от системной темы Windows.
+- **Локальные файлы «Это устройство»**: вкладка рядом с SSH-консолью с переключением дисков, быстрыми папками и двусторонним переносом файлов и папок (перетаскиванием или кнопками в один клик).
+- **Выделение рамкой**: зажим ЛКМ на пустой области или невыделенной строке выделяет сразу несколько файлов и папок (`Ctrl` добавляет к текущему выбору).
+- **Работа в системном трее**: крестик и `Alt+F4` всегда сворачивают приложение в трей, чтобы SSH-сессии и MCP не обрывались; полный выход — через ПКМ по иконке в трее.
+- **Новый установщик Windows**: современный дизайн с двумя колонками, корректной иконкой RCT, переключателем `RU / EN`, отображением свободного места на диске и плавными переходами.
+- **Плавные анимации и 60+ FPS**: добавлены аккуратные переходы между разделами и вкладками, оптимизирована отрисовка снега и снижена нагрузка на процессор и видеочип.
+- **Реалистичный новогодний снег**: вращающиеся кристаллические снежинки и лёгкие сугробики на верхних кромках панелей (отключается в «Настройках»).
+- **Исправление MCP**: убрано дублирование агентов в списке подключений.
+
 ## [0.2.0] - 2026-12-25
 
 ### English

@@ -56,14 +56,26 @@ pub fn paint_blurred_loader(
     ui.ctx().request_repaint();
     let painter = ui.painter_at(rect);
 
+    let is_light = theme::is_light();
+    let p = theme::palette();
+
     if blur_backdrop {
         // Multi-layer frosted glass scrim simulating blurred backdrop depth
-        let scrim_a = (178.0 * alpha) as u8;
-        painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(8, 12, 19, scrim_a));
+        let scrim_a = (if is_light { 195.0 } else { 178.0 } * alpha) as u8;
+        let scrim_rgb = if is_light {
+            Color32::from_rgba_unmultiplied(241, 245, 249, scrim_a)
+        } else {
+            Color32::from_rgba_unmultiplied(8, 12, 19, scrim_a)
+        };
+        painter.rect_filled(rect, 0.0, scrim_rgb);
 
         // Soft diffused horizontal frost bands to scatter underlying high-contrast lines
-        let band_a = (36.0 * alpha) as u8;
-        let band_color = Color32::from_rgba_unmultiplied(20, 28, 42, band_a);
+        let band_a = (if is_light { 42.0 } else { 36.0 } * alpha) as u8;
+        let band_color = if is_light {
+            Color32::from_rgba_unmultiplied(226, 232, 240, band_a)
+        } else {
+            Color32::from_rgba_unmultiplied(20, 28, 42, band_a)
+        };
         let step = 12.0;
         let mut y = rect.min.y;
         while y < rect.max.y {
@@ -81,7 +93,11 @@ pub fn paint_blurred_loader(
             Pos2::ZERO,
             Pos2::new(rect.width() / 64.0, rect.height() / 64.0),
         );
-        let tint = Color32::from_rgba_unmultiplied(220, 232, 255, (140.0 * alpha) as u8);
+        let tint = if is_light {
+            Color32::from_rgba_unmultiplied(148, 163, 184, (90.0 * alpha) as u8)
+        } else {
+            Color32::from_rgba_unmultiplied(220, 232, 255, (140.0 * alpha) as u8)
+        };
         painter.image(tex.id(), rect, uv, tint);
 
         // Soft blue radial glow around the center card
@@ -93,11 +109,12 @@ pub fn paint_blurred_loader(
             );
         }
     } else {
-        painter.rect_filled(
-            rect,
-            0.0,
-            Color32::from_rgba_unmultiplied(8, 12, 19, (125.0 * alpha) as u8),
-        );
+        let scrim = if is_light {
+            Color32::from_rgba_unmultiplied(241, 245, 249, (150.0 * alpha) as u8)
+        } else {
+            Color32::from_rgba_unmultiplied(8, 12, 19, (125.0 * alpha) as u8)
+        };
+        painter.rect_filled(rect, 0.0, scrim);
     }
 
     // Floating elevated glass card
@@ -109,13 +126,14 @@ pub fn paint_blurred_loader(
     painter.rect_filled(
         card_rect.expand(4.0),
         CornerRadius::same(14),
-        Color32::from_rgba_unmultiplied(0, 0, 0, (70.0 * alpha) as u8),
+        Color32::from_rgba_unmultiplied(0, 0, 0, (if is_light { 26.0 } else { 70.0 } * alpha) as u8),
     );
-    painter.rect_filled(
-        card_rect,
-        CornerRadius::same(12),
-        Color32::from_rgba_unmultiplied(18, 24, 36, (238.0 * alpha) as u8),
-    );
+    let card_fill = if is_light {
+        Color32::from_rgba_unmultiplied(255, 255, 255, (244.0 * alpha) as u8)
+    } else {
+        Color32::from_rgba_unmultiplied(18, 24, 36, (238.0 * alpha) as u8)
+    };
+    painter.rect_filled(card_rect, CornerRadius::same(12), card_fill);
     painter.rect_stroke(
         card_rect,
         CornerRadius::same(12),
@@ -136,7 +154,12 @@ pub fn paint_blurred_loader(
         Align2::CENTER_CENTER,
         title,
         FontId::proportional(13.0),
-        Color32::from_rgba_unmultiplied(230, 237, 243, (255.0 * alpha) as u8),
+        Color32::from_rgba_unmultiplied(
+            p.text_primary.r(),
+            p.text_primary.g(),
+            p.text_primary.b(),
+            (255.0 * alpha) as u8,
+        ),
     );
     if let Some(sub) = subtitle {
         painter.text(
@@ -144,7 +167,12 @@ pub fn paint_blurred_loader(
             Align2::CENTER_CENTER,
             sub,
             FontId::monospace(11.0),
-            Color32::from_rgba_unmultiplied(148, 163, 184, (235.0 * alpha) as u8),
+            Color32::from_rgba_unmultiplied(
+                p.text_muted.r(),
+                p.text_muted.g(),
+                p.text_muted.b(),
+                (235.0 * alpha) as u8,
+            ),
         );
     }
 }
@@ -157,15 +185,15 @@ fn paint_circle_spinner(
     alpha: f32,
     progress: Option<f32>,
 ) {
-    // Background track ring
-    painter.circle_stroke(
-        center,
-        radius,
-        Stroke::new(
-            3.0,
-            Color32::from_rgba_unmultiplied(36, 48, 66, (210.0 * alpha) as u8),
-        ),
+    let p = theme::palette();
+    let track = Color32::from_rgba_unmultiplied(
+        p.border_subtle.r(),
+        p.border_subtle.g(),
+        p.border_subtle.b(),
+        (210.0 * alpha) as u8,
     );
+    // Background track ring
+    painter.circle_stroke(center, radius, Stroke::new(3.0, track));
 
     let segments = 28usize;
     if let Some(frac) = progress {
@@ -193,7 +221,12 @@ fn paint_circle_spinner(
             Align2::CENTER_CENTER,
             format!("{}%", (frac * 100.0).round() as u32),
             FontId::monospace(10.0),
-            Color32::from_rgba_unmultiplied(230, 237, 243, (255.0 * alpha) as u8),
+            Color32::from_rgba_unmultiplied(
+                p.text_primary.r(),
+                p.text_primary.g(),
+                p.text_primary.b(),
+                (255.0 * alpha) as u8,
+            ),
         );
     } else {
         let head = time * 4.2;
@@ -279,36 +312,37 @@ pub fn icon_button(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, height), sense);
     let painter = ui.painter_at(rect);
 
+    let p = theme::palette();
     let (fill, stroke_col, fg) = match style {
         BtnStyle::Primary => {
             if !enabled {
-                (Color32::from_rgb(28, 42, 68), Color32::from_rgb(38, 56, 88), theme::TEXT_MUTED)
+                (p.bg_surface_alt, p.border_subtle, p.text_muted)
             } else if resp.is_pointer_button_down_on() {
                 (Color32::from_rgb(29, 78, 216), Color32::from_rgb(96, 165, 250), Color32::WHITE)
             } else if resp.hovered() {
                 (Color32::from_rgb(59, 130, 246), Color32::from_rgb(147, 197, 253), Color32::WHITE)
             } else {
-                (theme::ACCENT_BLUE, Color32::from_rgb(70, 138, 248), Color32::WHITE)
+                (p.accent_blue, Color32::from_rgb(70, 138, 248), Color32::WHITE)
             }
         }
         BtnStyle::Danger => {
             if !enabled {
-                (Color32::from_rgb(20, 26, 36), Color32::from_rgb(30, 38, 50), Color32::from_rgb(90, 102, 118))
+                (p.bg_surface, p.border_subtle, p.text_muted)
             } else if resp.hovered() {
-                (Color32::from_rgb(92, 26, 34), theme::ACCENT_RED, Color32::from_rgb(255, 220, 220))
+                (p.accent_red_bg, p.accent_red, p.text_danger)
             } else {
-                (theme::BG_SURFACE_ALT, theme::BORDER_SUBTLE, theme::TEXT_PRIMARY)
+                (p.bg_surface_alt, p.border_subtle, p.text_primary)
             }
         }
         BtnStyle::Default => {
             if !enabled {
-                (Color32::from_rgb(20, 26, 36), Color32::from_rgb(30, 38, 50), Color32::from_rgb(90, 102, 118))
+                (p.bg_surface, p.border_subtle, p.text_muted)
             } else if resp.is_pointer_button_down_on() {
-                (Color32::from_rgb(34, 46, 64), theme::ACCENT_BLUE_HOVER, Color32::WHITE)
+                (p.bg_surface_hover, p.accent_blue_hover, p.text_strong)
             } else if resp.hovered() {
-                (Color32::from_rgb(30, 40, 56), theme::BORDER_STRONG, Color32::WHITE)
+                (p.bg_surface_hover, p.border_strong, p.text_strong)
             } else {
-                (theme::BG_SURFACE_ALT, theme::BORDER_SUBTLE, theme::TEXT_PRIMARY)
+                (p.bg_surface_alt, p.border_subtle, p.text_primary)
             }
         }
     };
@@ -330,7 +364,7 @@ pub fn icon_button(
         Vec2::splat(13.0),
     );
     let icon_col = if style == BtnStyle::Default && enabled && !resp.hovered() {
-        theme::TEXT_MUTED
+        p.text_muted
     } else {
         fg
     };

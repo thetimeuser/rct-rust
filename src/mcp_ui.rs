@@ -166,7 +166,7 @@ pub fn show_mcp_view(
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
-                .fill(theme::BG_ROOT)
+                .fill(theme::bg_root())
                 .inner_margin(egui::Margin::same(22)),
         )
         .show(ui, |ui| {
@@ -179,25 +179,25 @@ pub fn show_mcp_view(
                     ic_rect,
                     IconKind::Plug,
                     if status.running {
-                        theme::ACCENT_EMERALD
+                        theme::accent_emerald()
                     } else {
-                        theme::ACCENT_BLUE
+                        theme::accent_blue()
                     },
                 );
                 ui.heading(
                     egui::RichText::new(lang.t("MCP Коннектор для ИИ", "MCP Connector for AI"))
                         .size(20.0)
                         .strong()
-                        .color(theme::TEXT_PRIMARY),
+                        .color(theme::text_primary()),
                 );
                 ui.add_space(6.0);
                 let (pill_txt, pill_col) = if status.running {
                     (
                         format!("127.0.0.1:{}", status.bound_port),
-                        theme::ACCENT_EMERALD,
+                        theme::accent_emerald(),
                     )
                 } else {
-                    (lang.t("Остановлен", "Stopped").to_owned(), theme::TEXT_MUTED)
+                    (lang.t("Остановлен", "Stopped").to_owned(), theme::text_muted())
                 };
                 status_pill(ui, &pill_txt, pill_col);
 
@@ -209,7 +209,7 @@ pub fn show_mcp_view(
                     };
                     let btn = if status.running {
                         egui::Button::new(
-                            egui::RichText::new(toggle_txt).size(12.5).color(Color32::WHITE),
+                            egui::RichText::new(toggle_txt).size(12.5).color(theme::palette().text_strong),
                         )
                         .fill(Color32::from_rgb(138, 42, 49))
                         .stroke(Stroke::new(1.0, Color32::from_rgb(190, 74, 82)))
@@ -236,17 +236,17 @@ pub fn show_mcp_view(
                     "Secure local Model Context Protocol gateway — AI agents access servers through encrypted keys and granular RBAC without ever seeing passwords.",
                 ))
                 .size(12.5)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
             );
 
             ui.add_space(12.0);
 
             // ── Notices / Errors ──────────────────────────────────────────────
             if let Some(err) = ui_state.error.clone().or(status.last_error.clone()) {
-                banner_frame(ui, Color32::from_rgb(56, 22, 26), Color32::from_rgb(190, 74, 82), &err, theme::ACCENT_RED);
+                banner_frame(ui, theme::palette().bg_banner_error, theme::palette().accent_red_border, &err, theme::accent_red());
                 ui.add_space(8.0);
             } else if let Some(msg) = ui_state.active_notice() {
-                banner_frame(ui, Color32::from_rgb(16, 46, 36), Color32::from_rgb(52, 211, 153), msg, theme::ACCENT_EMERALD);
+                banner_frame(ui, theme::palette().bg_banner_ok, theme::accent_emerald(), msg, theme::accent_emerald());
                 ui.add_space(8.0);
             }
 
@@ -266,12 +266,12 @@ pub fn show_mcp_view(
                             egui::RichText::new(label)
                                 .size(12.5)
                                 .strong()
-                                .color(if active { Color32::WHITE } else { theme::TEXT_PRIMARY }),
+                                .color(if active { Color32::WHITE } else { theme::text_primary() }),
                         )
-                        .fill(if active { theme::ACCENT_BLUE } else { theme::BG_SURFACE_ALT })
+                        .fill(if active { theme::accent_blue() } else { theme::bg_surface_alt() })
                         .stroke(Stroke::new(
                             1.0,
-                            if active { theme::ACCENT_BLUE } else { theme::BORDER_SUBTLE },
+                            if active { theme::accent_blue() } else { theme::border_subtle() },
                         ))
                         .corner_radius(CornerRadius::same(7))
                         .min_size(Vec2::new(0.0, 30.0)),
@@ -334,13 +334,13 @@ fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
 
 fn kpi_card(ui: &mut egui::Ui, w: f32, title: &str, value: &str, accent: Color32) {
     egui::Frame::new()
-        .fill(theme::BG_SURFACE)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_surface())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
             ui.set_width((w - 30.0).max(110.0));
-            ui.label(egui::RichText::new(title).size(11.5).color(theme::TEXT_MUTED));
+            ui.label(egui::RichText::new(title).size(11.5).color(theme::text_muted()));
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(value)
@@ -377,9 +377,9 @@ fn show_overview_tab(
                 lang.t("Выкл", "Off")
             },
             if status.running {
-                theme::ACCENT_EMERALD
+                theme::accent_emerald()
             } else {
-                theme::TEXT_MUTED
+                theme::text_muted()
             },
         );
         kpi_card(
@@ -387,7 +387,7 @@ fn show_overview_tab(
             card_w,
             lang.t("Ключи доступа", "Access keys"),
             &config.keys.len().to_string(),
-            theme::ACCENT_BLUE,
+            theme::accent_blue(),
         );
         kpi_card(
             ui,
@@ -395,9 +395,9 @@ fn show_overview_tab(
             lang.t("Подключено агентов", "Connected agents"),
             &status.agents_count.to_string(),
             if status.agents_count > 0 {
-                theme::ACCENT_EMERALD
+                theme::accent_emerald()
             } else {
-                theme::TEXT_PRIMARY
+                theme::text_primary()
             },
         );
         kpi_card(
@@ -405,7 +405,7 @@ fn show_overview_tab(
             card_w,
             lang.t("Всего запросов", "Total requests"),
             &status.total_requests.to_string(),
-            theme::TEXT_PRIMARY,
+            theme::text_primary(),
         );
     });
 
@@ -413,8 +413,8 @@ fn show_overview_tab(
 
     // ── Server Binding Settings Card ──────────────────────────────────────────
     egui::Frame::new()
-        .fill(theme::BG_SURFACE)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_surface())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
@@ -423,7 +423,7 @@ fn show_overview_tab(
                 egui::RichText::new(lang.t("Параметры локального сервера", "Local Server Settings"))
                     .size(14.0)
                     .strong()
-                    .color(theme::TEXT_PRIMARY),
+                    .color(theme::text_primary()),
             );
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
@@ -431,13 +431,13 @@ fn show_overview_tab(
                 ui.label(
                     egui::RichText::new(lang.t("Адрес:", "Bind address:"))
                         .size(12.5)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 );
                 ui.label(
                     egui::RichText::new("127.0.0.1 :")
                         .monospace()
                         .size(12.5)
-                        .color(theme::TEXT_PRIMARY),
+                        .color(theme::text_primary()),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut ui_state.port_text)
@@ -479,7 +479,7 @@ fn show_overview_tab(
                     ))
                     .monospace()
                     .size(11.0)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
                 );
             });
         });
@@ -488,8 +488,8 @@ fn show_overview_tab(
 
     // ── AI Client Config Generator ────────────────────────────────────────────
     egui::Frame::new()
-        .fill(theme::BG_SURFACE)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_surface())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
@@ -502,7 +502,7 @@ fn show_overview_tab(
                     ))
                     .size(14.0)
                     .strong()
-                    .color(theme::TEXT_PRIMARY),
+                    .color(theme::text_primary()),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -523,7 +523,7 @@ fn show_overview_tab(
                         "Create at least one encrypted access key first — ready-to-paste JSON configs for Cursor, Claude Desktop, Windsurf, and Antigravity will appear here.",
                     ))
                     .size(12.5)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
                 );
                 return;
             }
@@ -534,7 +534,7 @@ fn show_overview_tab(
                 ui.label(
                     egui::RichText::new(lang.t("Ключ:", "Key:"))
                         .size(12.0)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 );
                 let sel_label = ui_state
                     .selected_key_id
@@ -567,9 +567,9 @@ fn show_overview_tab(
                             egui::Button::new(
                                 egui::RichText::new(label)
                                     .size(11.5)
-                                    .color(if active { Color32::WHITE } else { theme::TEXT_PRIMARY }),
+                                    .color(if active { Color32::WHITE } else { theme::text_primary() }),
                             )
-                            .fill(if active { theme::ACCENT_BLUE } else { theme::BG_SURFACE_ALT })
+                            .fill(if active { theme::accent_blue() } else { theme::bg_surface_alt() })
                             .corner_radius(CornerRadius::same(6)),
                         )
                         .clicked()
@@ -594,8 +594,8 @@ fn show_overview_tab(
             };
 
             egui::Frame::new()
-                .fill(theme::BG_TERMINAL)
-                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .fill(theme::bg_terminal())
+                .stroke(Stroke::new(1.0, theme::border_subtle()))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
@@ -648,7 +648,7 @@ fn show_keys_tab(
             egui::RichText::new(lang.t("Зашифрованные ключи доступа", "Encrypted Access Keys"))
                 .size(15.0)
                 .strong()
-                .color(theme::TEXT_PRIMARY),
+                .color(theme::text_primary()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui_state.key_form.is_none()
@@ -668,8 +668,8 @@ fn show_keys_tab(
         let mut keep_open = true;
         let mut save_clicked = false;
         egui::Frame::new()
-            .fill(theme::BG_SURFACE)
-            .stroke(Stroke::new(1.0, theme::ACCENT_BLUE))
+            .fill(theme::bg_surface())
+            .stroke(Stroke::new(1.0, theme::accent_blue()))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin::same(16))
             .show(ui, |ui| {
@@ -679,11 +679,11 @@ fn show_keys_tab(
                 } else {
                     lang.t("Новый зашифрованный ключ MCP", "New Encrypted MCP Key")
                 };
-                ui.label(egui::RichText::new(title).size(14.0).strong().color(Color32::WHITE));
+                ui.label(egui::RichText::new(title).size(14.0).strong().color(theme::palette().text_strong));
                 ui.add_space(8.0);
 
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new(lang.t("Название:", "Name:")).size(12.0).color(theme::TEXT_MUTED));
+                    ui.label(egui::RichText::new(lang.t("Название:", "Name:")).size(12.0).color(theme::text_muted()));
                     ui.add(
                         egui::TextEdit::singleline(&mut form.name)
                             .hint_text("Cursor / Claude Desktop / Antigravity")
@@ -691,7 +691,7 @@ fn show_keys_tab(
                     );
                     if form.editing_id.is_none() {
                         ui.add_space(10.0);
-                        ui.label(egui::RichText::new(lang.t("Срок:", "Expires:")).size(12.0).color(theme::TEXT_MUTED));
+                        ui.label(egui::RichText::new(lang.t("Срок:", "Expires:")).size(12.0).color(theme::text_muted()));
                         let exp_lbl = match form.expiry {
                             ExpiryChoice::Never => lang.t("Бессрочно", "Never"),
                             ExpiryChoice::Hours24 => lang.t("24 часа", "24 hours"),
@@ -712,7 +712,7 @@ fn show_keys_tab(
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                    ui.label(egui::RichText::new(lang.t("Пресет:", "Preset:")).size(12.0).color(theme::TEXT_MUTED));
+                    ui.label(egui::RichText::new(lang.t("Пресет:", "Preset:")).size(12.0).color(theme::text_muted()));
                     for (preset, lbl) in [
                         (McpPreset::ReadOnly, "Read-Only"),
                         (McpPreset::Developer, "Developer"),
@@ -731,7 +731,7 @@ fn show_keys_tab(
                 });
 
                 ui.add_space(10.0);
-                ui.label(egui::RichText::new(lang.t("Разрешённые инструменты:", "Allowed tools:")).size(12.0).strong().color(theme::TEXT_PRIMARY));
+                ui.label(egui::RichText::new(lang.t("Разрешённые инструменты:", "Allowed tools:")).size(12.0).strong().color(theme::text_primary()));
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(14.0, 6.0);
                     ui.checkbox(&mut form.perms.allow_list_profiles, "list_profiles");
@@ -752,19 +752,19 @@ fn show_keys_tab(
                         &mut form.perms.require_approval_for_exec,
                         lang.t("Спрашивать подтверждение для ssh_exec", "Require approval for ssh_exec"),
                     );
-                    ui.label(egui::RichText::new(lang.t("Таймаут (с):", "Timeout (s):")).size(12.0).color(theme::TEXT_MUTED));
+                    ui.label(egui::RichText::new(lang.t("Таймаут (с):", "Timeout (s):")).size(12.0).color(theme::text_muted()));
                     ui.add(egui::DragValue::new(&mut form.perms.max_exec_timeout_secs).range(5..=300));
                 });
 
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new(lang.t("Доступ к серверам:", "Server access:")).size(12.0).strong().color(theme::TEXT_PRIMARY));
+                ui.label(egui::RichText::new(lang.t("Доступ к серверам:", "Server access:")).size(12.0).strong().color(theme::text_primary()));
                 ui.checkbox(
                     &mut form.perms.all_profiles,
                     lang.t("Все профили", "All profiles"),
                 );
                 if !form.perms.all_profiles {
                     if profiles.is_empty() {
-                        ui.label(egui::RichText::new(lang.t("Профили ещё не добавлены", "No profiles yet")).size(11.5).color(theme::TEXT_MUTED));
+                        ui.label(egui::RichText::new(lang.t("Профили ещё не добавлены", "No profiles yet")).size(11.5).color(theme::text_muted()));
                     } else {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(12.0, 4.0);
@@ -791,7 +791,7 @@ fn show_keys_tab(
                         "Allowed SFTP path prefixes (one per line, empty = unrestricted):",
                     ))
                     .size(12.0)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
                 );
                 ui.add(
                     egui::TextEdit::multiline(&mut form.paths_text)
@@ -803,7 +803,7 @@ fn show_keys_tab(
 
                 if let Some(ref e) = form.error {
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(e).size(12.0).color(theme::ACCENT_RED));
+                    ui.label(egui::RichText::new(e).size(12.0).color(theme::accent_red()));
                 }
 
                 ui.add_space(10.0);
@@ -877,8 +877,8 @@ fn show_keys_tab(
     // ── Keys List ─────────────────────────────────────────────────────────────
     if config.keys.is_empty() {
         egui::Frame::new()
-            .fill(theme::BG_SURFACE)
-            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+            .fill(theme::bg_surface())
+            .stroke(Stroke::new(1.0, theme::border_subtle()))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin::same(24))
             .show(ui, |ui| {
@@ -890,7 +890,7 @@ fn show_keys_tab(
                             "No MCP keys yet. Click “+ Create key” to grant scoped access to an AI agent.",
                         ))
                         .size(13.0)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                     );
                 });
             });
@@ -906,8 +906,8 @@ fn show_keys_tab(
     for key in &config.keys {
         let expired = key.is_expired(now_ts);
         egui::Frame::new()
-            .fill(theme::BG_SURFACE)
-            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+            .fill(theme::bg_surface())
+            .stroke(Stroke::new(1.0, theme::border_subtle()))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
@@ -918,21 +918,21 @@ fn show_keys_tab(
                         egui::RichText::new(&key.name)
                             .size(14.0)
                             .strong()
-                            .color(theme::TEXT_PRIMARY),
+                            .color(theme::text_primary()),
                     );
-                    status_pill(ui, key.permissions.preset_label(), theme::ACCENT_BLUE);
+                    status_pill(ui, key.permissions.preset_label(), theme::accent_blue());
                     if !key.enabled {
-                        status_pill(ui, lang.t("Отключён", "Disabled"), theme::TEXT_MUTED);
+                        status_pill(ui, lang.t("Отключён", "Disabled"), theme::text_muted());
                     } else if expired {
-                        status_pill(ui, lang.t("Истёк", "Expired"), theme::ACCENT_RED);
+                        status_pill(ui, lang.t("Истёк", "Expired"), theme::accent_red());
                     } else {
-                        status_pill(ui, lang.t("Активен", "Active"), theme::ACCENT_EMERALD);
+                        status_pill(ui, lang.t("Активен", "Active"), theme::accent_emerald());
                     }
                     ui.label(
                         egui::RichText::new(&key.key_prefix)
                             .monospace()
                             .size(11.5)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                 });
 
@@ -963,7 +963,7 @@ fn show_keys_tab(
                         lang.t("Последний запрос", "Last used")
                     ))
                     .size(11.5)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
                 );
 
                 ui.add_space(8.0);
@@ -1055,13 +1055,13 @@ fn show_agents_tab(ui: &mut egui::Ui, runtime_state: &McpRuntimeState, lang: Lan
             egui::RichText::new(lang.t("Ожидают подтверждения", "Pending Approvals"))
                 .size(14.5)
                 .strong()
-                .color(theme::ACCENT_AMBER),
+                .color(theme::accent_amber()),
         );
         ui.add_space(6.0);
         for ap in approvals {
             egui::Frame::new()
-                .fill(Color32::from_rgb(48, 36, 16))
-                .stroke(Stroke::new(1.0, theme::ACCENT_AMBER))
+                .fill(theme::palette().bg_banner_warn)
+                .stroke(Stroke::new(1.0, theme::accent_amber()))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
@@ -1073,15 +1073,15 @@ fn show_agents_tab(ui: &mut egui::Ui, runtime_state: &McpRuntimeState, lang: Lan
                         ))
                         .size(12.5)
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(theme::palette().text_strong),
                     );
                     ui.add_space(6.0);
                     egui::Frame::new()
-                        .fill(theme::BG_TERMINAL)
+                        .fill(theme::bg_terminal())
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new(&ap.command).monospace().size(12.0).color(theme::ACCENT_AMBER));
+                            ui.label(egui::RichText::new(&ap.command).monospace().size(12.0).color(theme::accent_amber()));
                         });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -1099,22 +1099,34 @@ fn show_agents_tab(ui: &mut egui::Ui, runtime_state: &McpRuntimeState, lang: Lan
     }
 
     let agents = runtime_state.connected_agents_snapshot();
-    ui.label(
-        egui::RichText::new(format!(
-            "{} ({})",
-            lang.t("Подключённые ИИ-агенты", "Connected AI Agents"),
-            agents.len()
-        ))
-        .size(15.0)
-        .strong()
-        .color(theme::TEXT_PRIMARY),
-    );
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(format!(
+                "{} ({})",
+                lang.t("Подключённые ИИ-агенты", "Connected AI Agents"),
+                agents.len()
+            ))
+            .size(15.0)
+            .strong()
+            .color(theme::text_primary()),
+        );
+        if !agents.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(theme::regular_button(lang.t("Отключить всех", "Disconnect all")))
+                    .clicked()
+                {
+                    runtime_state.disconnect_all_agents();
+                }
+            });
+        }
+    });
     ui.add_space(8.0);
 
     if agents.is_empty() {
         egui::Frame::new()
-            .fill(theme::BG_SURFACE)
-            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+            .fill(theme::bg_surface())
+            .stroke(Stroke::new(1.0, theme::border_subtle()))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin::same(24))
             .show(ui, |ui| {
@@ -1126,7 +1138,7 @@ fn show_agents_tab(ui: &mut egui::Ui, runtime_state: &McpRuntimeState, lang: Lan
                             "No active MCP agents right now. Connect Cursor, Claude Desktop, or Antigravity using a snippet from Overview & Connect.",
                         ))
                         .size(13.0)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                     );
                 });
             });
@@ -1136,8 +1148,8 @@ fn show_agents_tab(ui: &mut egui::Ui, runtime_state: &McpRuntimeState, lang: Lan
     let mut disconnect_sid: Option<String> = None;
     for a in agents {
         egui::Frame::new()
-            .fill(theme::BG_SURFACE)
-            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+            .fill(theme::bg_surface())
+            .stroke(Stroke::new(1.0, theme::border_subtle()))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
@@ -1148,9 +1160,9 @@ fn show_agents_tab(ui: &mut egui::Ui, runtime_state: &McpRuntimeState, lang: Lan
                         dot_r.center(),
                         4.0,
                         if a.sse_active || a.requests_count > 0 {
-                            theme::ACCENT_EMERALD
+                            theme::accent_emerald()
                         } else {
-                            theme::ACCENT_AMBER
+                            theme::accent_amber()
                         },
                     );
                     let title = if a.client_version.is_empty() {
@@ -1158,18 +1170,18 @@ fn show_agents_tab(ui: &mut egui::Ui, runtime_state: &McpRuntimeState, lang: Lan
                     } else {
                         format!("{} v{}", a.client_name, a.client_version)
                     };
-                    ui.label(egui::RichText::new(title).size(14.0).strong().color(theme::TEXT_PRIMARY));
-                    status_pill(ui, a.transport.label(), theme::ACCENT_BLUE);
+                    ui.label(egui::RichText::new(title).size(14.0).strong().color(theme::text_primary()));
+                    status_pill(ui, a.transport.label(), theme::accent_blue());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(
                                 egui::Button::new(
                                     egui::RichText::new(lang.t("Отключить", "Disconnect"))
                                         .size(11.5)
-                                        .color(theme::ACCENT_RED),
+                                        .color(theme::accent_red()),
                                 )
-                                .fill(Color32::from_rgb(56, 22, 26))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(160, 64, 72)))
+                                .fill(theme::palette().bg_banner_error)
+                                .stroke(Stroke::new(1.0, theme::palette().accent_red_border))
                                 .corner_radius(CornerRadius::same(6)),
                             )
                             .clicked()
@@ -1193,7 +1205,7 @@ fn show_agents_tab(ui: &mut egui::Ui, runtime_state: &McpRuntimeState, lang: Lan
                         format_ts_short(a.last_activity_at)
                     ))
                     .size(11.5)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
                 );
             });
         ui.add_space(8.0);
@@ -1217,7 +1229,7 @@ fn show_audit_tab(ui: &mut egui::Ui, runtime_state: &McpRuntimeState, lang: Lang
             ))
             .size(15.0)
             .strong()
-            .color(theme::TEXT_PRIMARY),
+            .color(theme::text_primary()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if !entries.is_empty()
@@ -1233,8 +1245,8 @@ fn show_audit_tab(ui: &mut egui::Ui, runtime_state: &McpRuntimeState, lang: Lang
 
     if entries.is_empty() {
         egui::Frame::new()
-            .fill(theme::BG_SURFACE)
-            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+            .fill(theme::bg_surface())
+            .stroke(Stroke::new(1.0, theme::border_subtle()))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin::same(24))
             .show(ui, |ui| {
@@ -1243,7 +1255,7 @@ fn show_audit_tab(ui: &mut egui::Ui, runtime_state: &McpRuntimeState, lang: Lang
                     ui.label(
                         egui::RichText::new(lang.t("Журнал пока пуст", "Audit log is empty"))
                             .size(13.0)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                 });
             });
@@ -1252,18 +1264,18 @@ fn show_audit_tab(ui: &mut egui::Ui, runtime_state: &McpRuntimeState, lang: Lang
 
     for (idx, e) in entries.iter().enumerate() {
         let row_bg = if idx % 2 == 0 {
-            theme::BG_SURFACE
+            theme::bg_surface()
         } else {
-            theme::BG_SURFACE_ALT
+            theme::bg_surface_alt()
         };
         let (st_lbl, st_col) = match e.status {
-            McpAuditStatus::Allowed => ("OK", theme::ACCENT_EMERALD),
-            McpAuditStatus::Denied => ("DENY", theme::ACCENT_RED),
-            McpAuditStatus::Error => ("ERR", theme::ACCENT_AMBER),
+            McpAuditStatus::Allowed => ("OK", theme::accent_emerald()),
+            McpAuditStatus::Denied => ("DENY", theme::accent_red()),
+            McpAuditStatus::Error => ("ERR", theme::accent_amber()),
         };
         egui::Frame::new()
             .fill(row_bg)
-            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+            .stroke(Stroke::new(1.0, theme::border_subtle()))
             .corner_radius(CornerRadius::same(7))
             .inner_margin(egui::Margin::symmetric(12, 7))
             .show(ui, |ui| {
@@ -1274,7 +1286,7 @@ fn show_audit_tab(ui: &mut egui::Ui, runtime_state: &McpRuntimeState, lang: Lang
                         egui::RichText::new(format_ts_short(e.timestamp))
                             .monospace()
                             .size(11.0)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                     status_pill(ui, st_lbl, st_col);
                     ui.label(
@@ -1282,23 +1294,23 @@ fn show_audit_tab(ui: &mut egui::Ui, runtime_state: &McpRuntimeState, lang: Lang
                             .monospace()
                             .strong()
                             .size(11.5)
-                            .color(theme::ACCENT_BLUE),
+                            .color(theme::accent_blue()),
                     );
                     ui.label(
                         egui::RichText::new(format!("{} ({})", e.agent_name, e.key_name))
                             .size(11.5)
-                            .color(theme::TEXT_PRIMARY),
+                            .color(theme::text_primary()),
                     );
                     ui.label(
                         egui::RichText::new(&e.target)
                             .monospace()
                             .size(11.0)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                     ui.label(
                         egui::RichText::new(format!("{} ms  •  {}", e.duration_ms, e.detail))
                             .size(11.0)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                 });
             });
@@ -1318,22 +1330,22 @@ pub fn show_mcp_approval_modal(ui: &mut egui::Ui, runtime_state: &McpRuntimeStat
         egui::Order::Middle,
         egui::Id::unique("mcp_approval_scrim"),
     ));
-    bg_painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(155));
+    bg_painter.rect_filled(screen, CornerRadius::ZERO, theme::palette().modal_backdrop);
 
     egui::Area::new(egui::Id::unique("mcp_approval_modal"))
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(&ctx, |ui| {
             egui::Frame::new()
-                .fill(theme::BG_SURFACE)
-                .stroke(Stroke::new(1.5, theme::ACCENT_AMBER))
+                .fill(theme::bg_surface())
+                .stroke(Stroke::new(1.5, theme::accent_amber()))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(egui::Margin::same(20))
                 .show(ui, |ui| {
                     ui.set_width(500.0);
                     let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
                     ui.horizontal(|ui| {
-                        loader_ui::paint_icon(ui.painter(), ic_r, IconKind::Plug, theme::ACCENT_AMBER);
+                        loader_ui::paint_icon(ui.painter(), ic_r, IconKind::Plug, theme::accent_amber());
                         ui.label(
                             egui::RichText::new(lang.t(
                                 "Подтверждение команды от ИИ-агента",
@@ -1341,7 +1353,7 @@ pub fn show_mcp_approval_modal(ui: &mut egui::Ui, runtime_state: &McpRuntimeStat
                             ))
                             .size(16.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(theme::palette().text_strong),
                         );
                     });
                     ui.add_space(8.0);
@@ -1355,17 +1367,17 @@ pub fn show_mcp_approval_modal(ui: &mut egui::Ui, runtime_state: &McpRuntimeStat
                             ap.profile_name
                         ))
                         .size(12.5)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                     );
                     ui.label(
                         egui::RichText::new(&ap.reason)
                             .size(12.0)
-                            .color(theme::ACCENT_AMBER),
+                            .color(theme::accent_amber()),
                     );
                     ui.add_space(10.0);
                     egui::Frame::new()
-                        .fill(theme::BG_TERMINAL)
-                        .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                        .fill(theme::bg_terminal())
+                        .stroke(Stroke::new(1.0, theme::border_strong()))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(egui::Margin::same(12))
                         .show(ui, |ui| {
@@ -1374,7 +1386,7 @@ pub fn show_mcp_approval_modal(ui: &mut egui::Ui, runtime_state: &McpRuntimeStat
                                 egui::RichText::new(&ap.command)
                                     .monospace()
                                     .size(12.5)
-                                    .color(Color32::WHITE),
+                                    .color(theme::palette().text_strong),
                             );
                         });
                     if pending.len() > 1 {
@@ -1386,7 +1398,7 @@ pub fn show_mcp_approval_modal(ui: &mut egui::Ui, runtime_state: &McpRuntimeStat
                                 pending.len() - 1
                             ))
                             .size(11.0)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                         );
                     }
                     ui.add_space(14.0);
@@ -1405,7 +1417,7 @@ pub fn show_mcp_approval_modal(ui: &mut egui::Ui, runtime_state: &McpRuntimeStat
 #[allow(dead_code)]
 fn _paint_badge(p: &egui::Painter, center: Pos2, count: usize) {
     let rect = Rect::from_center_size(center, Vec2::new(16.0, 14.0));
-    p.rect_filled(rect, CornerRadius::same(7), theme::ACCENT_EMERALD);
+    p.rect_filled(rect, CornerRadius::same(7), theme::accent_emerald());
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,

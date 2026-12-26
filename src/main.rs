@@ -7,6 +7,7 @@ mod crypto;
 mod editor_ui;
 mod i18n;
 mod loader_ui;
+mod local_fs_ui;
 mod media_engine;
 mod media_meta;
 mod media_ui;
@@ -17,23 +18,34 @@ mod mcp_ui;
 mod profiles;
 mod settings;
 mod sftp_ui;
+mod snow_ui;
 mod ssh;
 mod temp_cache;
 mod terminal_ui;
 mod theme;
+mod tray;
 mod updater;
 mod win_drag;
 
 use eframe::egui;
+use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
-    if std::env::args().any(|a| a == "--mcp") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--mcp") {
         if let Err(e) = mcp_server::run_stdio_mode() {
             eprintln!("rct_rust --mcp error: {e}");
             std::process::exit(1);
         }
         return Ok(());
     }
+
+    let bench_fps = args.iter().any(|a| a == "--bench-fps");
+    let bench_out = args
+        .iter()
+        .position(|a| a == "--bench-out")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from);
 
     // Wipe any temporary media preview files left by a previous crash / forced exit.
     temp_cache::cleanup_stale_sessions();
@@ -55,6 +67,12 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "RCT — SSH & SFTP Client",
         options,
-        Box::new(|cc| Ok(Box::new(app::RctApp::new(cc)))),
+        Box::new(move |cc| {
+            Ok(Box::new(app::RctApp::new_with_bench(
+                cc,
+                bench_fps,
+                bench_out.clone(),
+            )))
+        }),
     )
 }

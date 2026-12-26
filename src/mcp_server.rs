@@ -21,6 +21,7 @@ const PROTOCOL_VERSION_DEFAULT: &str = "2025-03-26";
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_AUDIT_ENTRIES: usize = 200;
 const APPROVAL_TIMEOUT_SECS: u64 = 60;
+const AGENT_IDLE_TTL_SECS: i64 = 15 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpTransport {
@@ -157,7 +158,15 @@ impl McpRuntimeState {
         self.request_repaint();
     }
 
+    fn prune_stale_agents(&self) {
+        let now = Utc::now().timestamp();
+        if let Ok(mut agents) = self.agents.lock() {
+            agents.retain(|_, a| a.sse_active || now - a.last_activity_at <= AGENT_IDLE_TTL_SECS);
+        }
+    }
+
     pub fn status_snapshot(&self) -> McpStatusSnapshot {
+        self.prune_stale_agents();
         let agents_count = self.agents.lock().map(|g| g.len()).unwrap_or(0);
         let pending_approvals_count = self
             .pending_approvals
@@ -176,6 +185,7 @@ impl McpRuntimeState {
     }
 
     pub fn connected_agents_snapshot(&self) -> Vec<ConnectedAgent> {
+        self.prune_stale_agents();
         let mut list: Vec<ConnectedAgent> = self
             .agents
             .lock()
@@ -186,7 +196,9 @@ impl McpRuntimeState {
     }
 
     pub fn disconnect_agent(&self, session_id: &str) {
-        if let Ok(mut rev) = self.revoked_sessions.lock() {
+        if !session_id.starts_with("stateless:")
+            && let Ok(mut rev) = self.revoked_sessions.lock()
+        {
             rev.insert(session_id.to_owned());
         }
         if let Ok(mut agents) = self.agents.lock() {
@@ -194,6 +206,23 @@ impl McpRuntimeState {
         }
         if let Ok(mut sse) = self.sse_channels.lock() {
             sse.remove(session_id);
+        }
+        self.request_repaint();
+    }
+
+    pub fn disconnect_all_agents(&self) {
+        if let Ok(mut agents) = self.agents.lock() {
+            if let Ok(mut rev) = self.revoked_sessions.lock() {
+                for sid in agents.keys() {
+                    if !sid.starts_with("stateless:") {
+                        rev.insert(sid.clone());
+                    }
+                }
+            }
+            agents.clear();
+        }
+        if let Ok(mut sse) = self.sse_channels.lock() {
+            sse.clear();
         }
         self.request_repaint();
     }
@@ -310,6 +339,14 @@ impl McpRuntimeState {
     ) {
         let now = Utc::now().timestamp();
         if let Ok(mut agents) = self.agents.lock() {
+            // Replace previous non-SSE ghost session from the same client & key so reconnects don't duplicate cards.
+            agents.retain(|sid, a| {
+                sid == session_id
+                    || a.sse_active
+                    || !(a.key_id == key.id
+                        && a.client_name == client_name
+                        && a.transport == transport)
+            });
             let entry = agents
                 .entry(session_id.to_owned())
                 .or_insert_with(|| ConnectedAgent {
@@ -1760,22 +1797,30 @@ async fn handle_http_connection(
             }
         };
 
-        let session_id = req
-            .headers
-            .get("mcp-session-id")
-            .filter(|s| !s.trim().is_empty())
-            .cloned()
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
-        if state.is_session_revoked(&session_id) {
-            let b = serde_json::to_vec(&json!({ "error": "Session has been disconnected in RCT" }))?;
-            return write_http_response(&mut write_half, 401, "Unauthorized", "application/json; charset=utf-8", &[], &b).await;
-        }
-
         let transport = McpTransport::from_header(req.headers.get("x-rct-transport").map(String::as_str));
         let Ok(val) = serde_json::from_slice::<Value>(&req.body) else {
             let b = serde_json::to_vec(&jsonrpc_err(Value::Null, -32700, "Parse error"))?;
             return write_http_response(&mut write_half, 400, "Bad Request", "application/json; charset=utf-8", &[], &b).await;
         };
+        let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+
+        // Reuse a stable session ID for stateless requests without Mcp-Session-Id to prevent duplicate agent cards.
+        let session_id = req
+            .headers
+            .get("mcp-session-id")
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| {
+                if method == "initialize" {
+                    Uuid::new_v4().to_string()
+                } else {
+                    format!("stateless:{}:{}", key.id, transport.label())
+                }
+            });
+        if state.is_session_revoked(&session_id) {
+            let b = serde_json::to_vec(&json!({ "error": "Session has been disconnected in RCT" }))?;
+            return write_http_response(&mut write_half, 401, "Unauthorized", "application/json; charset=utf-8", &[], &b).await;
+        }
 
         let reply_opt = handle_jsonrpc_request(&state, &key, &session_id, transport, val).await;
         let extra = [("Mcp-Session-Id", session_id.as_str())];
@@ -2187,6 +2232,92 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#,
         );
         assert_eq!(st, 401);
+
+        handle.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_agent_deduplication_stateless_and_reinit() {
+        let dir = std::env::temp_dir().join(format!("rct_mcp_dedup_test_{}", Uuid::new_v4()));
+        let store = ProfileStore::open_in_dir(&dir).unwrap();
+        let mut cfg = McpConfig::default();
+        let (_, raw_key) = cfg
+            .create_key(
+                store.vault(),
+                "antigravity".to_owned(),
+                McpPermissions::from_preset(McpPreset::ReadOnly),
+                None,
+            )
+            .unwrap();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = Arc::new(McpRuntimeState::new(dir.clone(), cfg, None));
+        let handle = McpServerHandle::start(&rt, Arc::clone(&state), 0).unwrap();
+        let port = handle.bound_port();
+        let auth_hdr = format!("Bearer {raw_key}");
+
+        // 1) 3 stateless calls without Mcp-Session-Id -> single card with requests_count == 3
+        for i in 1..=3 {
+            let (st, _, _) = raw_http_call(
+                port,
+                "POST",
+                "/mcp",
+                &[
+                    ("Content-Type", "application/json; charset=utf-8"),
+                    ("Authorization", &auth_hdr),
+                ],
+                &format!(r#"{{"jsonrpc":"2.0","id":{i},"method":"ping"}}"#),
+            );
+            assert_eq!(st, 200);
+        }
+        let agents = state.connected_agents_snapshot();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].requests_count, 3);
+
+        // 2) 2 consecutive initialize calls from same client & key -> old ghost session replaced
+        for i in 10..=11 {
+            let (st, _, _) = raw_http_call(
+                port,
+                "POST",
+                "/mcp",
+                &[
+                    ("Content-Type", "application/json; charset=utf-8"),
+                    ("Authorization", &auth_hdr),
+                ],
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":{i},"method":"initialize","params":{{"protocolVersion":"2025-03-26","clientInfo":{{"name":"Cursor","version":"1.0"}}}}}}"#
+                ),
+            );
+            assert_eq!(st, 200);
+        }
+        let cursor_agents: Vec<_> = state
+            .connected_agents_snapshot()
+            .into_iter()
+            .filter(|a| a.client_name == "Cursor")
+            .collect();
+        assert_eq!(cursor_agents.len(), 1);
+
+        // 3) disconnect_all_agents clears everything
+        state.disconnect_all_agents();
+        assert!(state.connected_agents_snapshot().is_empty());
+
+        // Stateless call still works after manual clear since key itself is still enabled
+        let (st, _, _) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &[
+                ("Content-Type", "application/json; charset=utf-8"),
+                ("Authorization", &auth_hdr),
+            ],
+            r#"{"jsonrpc":"2.0","id":99,"method":"ping"}"#,
+        );
+        assert_eq!(st, 200);
 
         handle.stop();
         let _ = std::fs::remove_dir_all(&dir);

@@ -355,8 +355,8 @@ pub fn show_media_pane(
     };
 
     egui::Frame::new()
-        .fill(theme::BG_SURFACE)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_surface())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .inner_margin(egui::Margin::symmetric(10, 7))
         .show(ui, |ui| {
             let inner_w = (pane_w - 22.0).max(180.0);
@@ -497,8 +497,8 @@ pub fn show_media_pane(
             // Breadcrumb bar
             ui.add_space(6.0);
             egui::Frame::new()
-                .fill(theme::BG_INPUT)
-                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .fill(theme::bg_input())
+                .stroke(Stroke::new(1.0, theme::border_subtle()))
                 .corner_radius(CornerRadius::same(7))
                 .inner_margin(egui::Margin::symmetric(10, 5))
                 .show(ui, |ui| {
@@ -515,20 +515,20 @@ pub fn show_media_pane(
                             egui::RichText::new(parent)
                                 .monospace()
                                 .size(11.5)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         );
                         ui.label(
                             egui::RichText::new("/")
                                 .monospace()
                                 .size(11.5)
-                                .color(theme::BORDER_STRONG),
+                                .color(theme::border_strong()),
                         );
                         ui.label(
                             egui::RichText::new(&tab.name)
                                 .monospace()
                                 .strong()
                                 .size(11.5)
-                                .color(theme::TEXT_PRIMARY),
+                                .color(theme::text_primary()),
                         );
                     });
                 });
@@ -538,8 +538,8 @@ pub fn show_media_pane(
     let footer_h = 31.0;
     let body_h = (ui.available_height() - footer_h).max(160.0);
     let body_resp = egui::Frame::new()
-        .fill(theme::BG_TERMINAL)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_terminal())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
             let inner_w = (pane_w - 30.0).max(200.0);
@@ -552,7 +552,7 @@ pub fn show_media_pane(
                     ui.add_space(40.0);
                     ui.label(
                         egui::RichText::new(format!("{} {err}", lang.t("Ошибка:", "Error:")))
-                            .color(theme::ACCENT_RED)
+                            .color(theme::accent_red())
                             .size(13.5),
                     );
                 });
@@ -597,8 +597,8 @@ pub fn show_media_pane(
 
     // ─── Bottom Status Bar ────────────────────────────────────────────────────
     egui::Frame::new()
-        .fill(theme::BG_TITLEBAR)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_titlebar())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .corner_radius(CornerRadius {
             nw: 0,
             ne: 0,
@@ -673,7 +673,7 @@ pub fn show_media_pane(
                 ui.label(
                     egui::RichText::new(status)
                         .size(11.0)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 );
             });
         });
@@ -796,7 +796,7 @@ fn show_audio_body(ui: &mut egui::Ui, tab: &mut MediaTab, inner_w: f32, lang: La
         let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(art_sz), Sense::hover());
         if let Some(ref tex) = tab.cover_tex {
             let p = ui.painter_at(art_rect);
-            p.rect_filled(art_rect, CornerRadius::same(18), theme::BG_SURFACE);
+            p.rect_filled(art_rect, CornerRadius::same(18), theme::bg_surface());
             p.image(
                 tex.id(),
                 art_rect.shrink(3.0),
@@ -819,7 +819,7 @@ fn show_audio_body(ui: &mut egui::Ui, tab: &mut MediaTab, inner_w: f32, lang: La
             egui::RichText::new(display_title)
                 .size(21.0)
                 .strong()
-                .color(Color32::WHITE),
+                .color(theme::palette().text_strong),
         );
         ui.add_space(4.0);
 
@@ -840,15 +840,15 @@ fn show_audio_body(ui: &mut egui::Ui, tab: &mut MediaTab, inner_w: f32, lang: La
         ui.label(
             egui::RichText::new(subtitle_parts.join("  •  "))
                 .size(12.0)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
         );
 
         // Expandable Info / Tags overlay panel
         if tab.show_info || tab.show_tags {
             ui.add_space(10.0);
             egui::Frame::new()
-                .fill(theme::BG_SURFACE)
-                .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                .fill(theme::bg_surface())
+                .stroke(Stroke::new(1.0, theme::border_strong()))
                 .corner_radius(CornerRadius::same(9))
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
@@ -862,7 +862,7 @@ fn show_audio_body(ui: &mut egui::Ui, tab: &mut MediaTab, inner_w: f32, lang: La
                             })
                             .strong()
                             .size(12.5)
-                            .color(Color32::WHITE),
+                            .color(theme::palette().text_strong),
                         );
                     });
                     ui.add_space(6.0);
@@ -878,7 +878,7 @@ fn show_audio_body(ui: &mut egui::Ui, tab: &mut MediaTab, inner_w: f32, lang: La
                                             "No ID3 / Vorbis / INFO tags found in this file.",
                                         ))
                                         .size(11.5)
-                                        .color(theme::TEXT_MUTED),
+                                        .color(theme::text_muted()),
                                     );
                                 } else {
                                     for (k, v) in &meta.tags {
@@ -887,12 +887,12 @@ fn show_audio_body(ui: &mut egui::Ui, tab: &mut MediaTab, inner_w: f32, lang: La
                                                 egui::RichText::new(format!("{k}:"))
                                                     .monospace()
                                                     .size(11.5)
-                                                    .color(theme::ACCENT_BLUE_HOVER),
+                                                    .color(theme::accent_blue_hover()),
                                             );
                                             ui.label(
                                                 egui::RichText::new(v)
                                                     .size(11.5)
-                                                    .color(theme::TEXT_PRIMARY),
+                                                    .color(theme::text_primary()),
                                             );
                                         });
                                     }
@@ -915,13 +915,13 @@ fn show_audio_body(ui: &mut egui::Ui, tab: &mut MediaTab, inner_w: f32, lang: La
                                         ui.label(
                                             egui::RichText::new(format!("{k}:"))
                                                 .size(11.5)
-                                                .color(theme::TEXT_MUTED),
+                                                .color(theme::text_muted()),
                                         );
                                         ui.label(
                                             egui::RichText::new(v)
                                                 .monospace()
                                                 .size(11.5)
-                                                .color(theme::TEXT_PRIMARY),
+                                                .color(theme::text_primary()),
                                         );
                                     });
                                 }
@@ -981,7 +981,7 @@ fn show_audio_body(ui: &mut egui::Ui, tab: &mut MediaTab, inner_w: f32, lang: La
     let play_x = wave_rect.min.x + wave_rect.width() * frac;
     wp.line_segment(
         [Pos2::new(wave_rect.min.x, rail_y), Pos2::new(wave_rect.max.x, rail_y)],
-        Stroke::new(3.0, Color32::from_rgb(30, 41, 59)),
+        Stroke::new(3.0, theme::border_subtle()),
     );
     wp.line_segment(
         [Pos2::new(wave_rect.min.x, rail_y), Pos2::new(play_x, rail_y)],
@@ -994,14 +994,14 @@ fn show_audio_body(ui: &mut egui::Ui, tab: &mut MediaTab, inner_w: f32, lang: La
             egui::RichText::new(format_duration(pos_secs))
                 .monospace()
                 .size(11.0)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 egui::RichText::new(format_duration(dur_secs))
                     .monospace()
                     .size(11.0)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
             );
         });
     });
@@ -1091,7 +1091,7 @@ fn show_video_body(
     vp_p.rect_stroke(
         vp_rect,
         CornerRadius::same(10),
-        Stroke::new(1.0, theme::BORDER_SUBTLE),
+        Stroke::new(1.0, theme::border_subtle()),
         egui::StrokeKind::Inside,
     );
 
@@ -1118,7 +1118,7 @@ fn show_video_body(
             Align2::CENTER_CENTER,
             lang.t("Декодирование видео...", "Decoding video..."),
             FontId::proportional(13.0),
-            theme::TEXT_MUTED,
+            theme::text_muted(),
         );
     }
     if vp_resp.clicked()
@@ -1130,8 +1130,8 @@ fn show_video_body(
     if tab.show_info {
         ui.add_space(6.0);
         egui::Frame::new()
-            .fill(theme::BG_SURFACE)
-            .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+            .fill(theme::bg_surface())
+            .stroke(Stroke::new(1.0, theme::border_strong()))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
@@ -1152,7 +1152,7 @@ fn show_video_body(
                     ))
                     .monospace()
                     .size(11.0)
-                    .color(theme::TEXT_PRIMARY),
+                    .color(theme::text_primary()),
                 );
             });
     }
@@ -1180,7 +1180,7 @@ fn show_video_body(
     let px = sc_rect.min.x + sc_rect.width() * frac;
     sp.line_segment(
         [Pos2::new(sc_rect.min.x, ry), Pos2::new(sc_rect.max.x, ry)],
-        Stroke::new(4.0, Color32::from_rgb(30, 41, 59)),
+        Stroke::new(4.0, theme::border_subtle()),
     );
     sp.line_segment(
         [Pos2::new(sc_rect.min.x, ry), Pos2::new(px, ry)],
@@ -1193,14 +1193,14 @@ fn show_video_body(
             egui::RichText::new(format_duration(pos_secs))
                 .monospace()
                 .size(11.0)
-                .color(theme::TEXT_MUTED),
+                .color(theme::text_muted()),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 egui::RichText::new(format_duration(dur_secs))
                     .monospace()
                     .size(11.0)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
             );
         });
     });
@@ -1250,12 +1250,15 @@ fn show_image_body(
     let (vp_rect, vp_resp) =
         ui.allocate_exact_size(Vec2::new(inner_w, vp_h), Sense::click_and_drag());
     let p = ui.painter_at(vp_rect);
-    p.rect_filled(vp_rect, CornerRadius::same(10), Color32::from_rgb(10, 14, 21));
+    p.rect_filled(vp_rect, CornerRadius::same(10), theme::bg_terminal());
 
     // Subtle transparency checkerboard
     let tile = 16.0;
-    let c_dark = Color32::from_rgb(14, 19, 28);
-    let c_light = Color32::from_rgb(19, 26, 38);
+    let (c_dark, c_light) = if theme::is_light() {
+        (Color32::from_rgb(226, 232, 240), Color32::from_rgb(241, 245, 249))
+    } else {
+        (Color32::from_rgb(14, 19, 28), Color32::from_rgb(19, 26, 38))
+    };
     let cols = (vp_rect.width() / tile).ceil() as usize;
     let rows = (vp_rect.height() / tile).ceil() as usize;
     for r in 0..rows {
@@ -1321,7 +1324,7 @@ fn show_image_body(
     p.rect_stroke(
         vp_rect,
         CornerRadius::same(10),
-        Stroke::new(1.0, theme::BORDER_SUBTLE),
+        Stroke::new(1.0, theme::border_subtle()),
         egui::StrokeKind::Inside,
     );
 
@@ -1330,8 +1333,8 @@ fn show_image_body(
     {
         ui.add_space(6.0);
         egui::Frame::new()
-            .fill(theme::BG_SURFACE)
-            .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+            .fill(theme::bg_surface())
+            .stroke(Stroke::new(1.0, theme::border_strong()))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
@@ -1349,14 +1352,14 @@ fn show_image_body(
                     ))
                     .monospace()
                     .size(11.0)
-                    .color(theme::TEXT_PRIMARY),
+                    .color(theme::text_primary()),
                 );
                 for (k, v) in im.tags.iter().take(6) {
                     ui.label(
                         egui::RichText::new(format!("{k}: {v}"))
                             .monospace()
                             .size(10.5)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                 }
             });
@@ -1457,8 +1460,8 @@ fn show_transport_row(
         }
         if ui
             .add(
-                egui::Button::new(egui::RichText::new("↻").size(13.0).color(if tab.looping { Color32::WHITE } else { theme::TEXT_MUTED }))
-                    .fill(if tab.looping { theme::ACCENT_BLUE } else { theme::BG_SURFACE_ALT })
+                egui::Button::new(egui::RichText::new("↻").size(13.0).color(if tab.looping { Color32::WHITE } else { theme::text_muted() }))
+                    .fill(if tab.looping { theme::accent_blue() } else { theme::bg_surface_alt() })
                     .corner_radius(CornerRadius::same(7))
                     .min_size(Vec2::new(28.0, 28.0)),
             )
@@ -1524,8 +1527,8 @@ fn show_transport_row(
 
 fn show_5col_metadata_card(ui: &mut egui::Ui, inner_w: f32, cols: [(&str, String); 5]) {
     egui::Frame::new()
-        .fill(theme::BG_SURFACE)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_surface())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .corner_radius(CornerRadius::same(9))
         .inner_margin(egui::Margin::symmetric(12, 9))
         .show(ui, |ui| {
@@ -1539,14 +1542,14 @@ fn show_5col_metadata_card(ui: &mut egui::Ui, inner_w: f32, cols: [(&str, String
                         ui.label(
                             egui::RichText::new(*label)
                                 .size(10.5)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         );
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(value)
                                     .monospace()
                                     .size(11.0)
-                                    .color(theme::TEXT_PRIMARY),
+                                    .color(theme::text_primary()),
                             )
                             .truncate(),
                         );

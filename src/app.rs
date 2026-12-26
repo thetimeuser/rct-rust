@@ -2,6 +2,7 @@ use crate::brand_icon;
 use crate::editor_ui::{self, EditorPaneState, RightPanelTab};
 use crate::i18n::Language;
 use crate::loader_ui::{self, BtnStyle, IconKind};
+use crate::local_fs_ui::{self, LeftPanelTab, LocalFsState, LocalFsUiAction};
 use crate::mcp_config::McpConfig;
 use crate::mcp_server::{McpRuntimeState, McpServerHandle};
 use crate::mcp_ui::{self, McpUiAction, McpUiState};
@@ -59,6 +60,17 @@ enum SessionStatus {
     Disconnected(String),
 }
 
+enum InAppFileDrag {
+    LocalToRemote {
+        tab_id: Uuid,
+        items: Vec<(PathBuf, String, bool)>,
+    },
+    RemoteToLocal {
+        tab_id: Uuid,
+        items: Vec<(String, String, bool)>,
+    },
+}
+
 struct ActiveSession {
     tab_id: Uuid,
     profile_id: Uuid,
@@ -68,8 +80,14 @@ struct ActiveSession {
     status: SessionStatus,
     split_ratio: f32,
     handle: SessionHandle,
+    left_tab: LeftPanelTab,
+    last_left_tab: LeftPanelTab,
+    left_tab_anim_at: Instant,
+    local_fs_state: LocalFsState,
     term_state: TerminalWidgetState,
     editor_state: EditorPaneState,
+    last_right_tab: RightPanelTab,
+    right_tab_anim_at: Instant,
     media_state: MediaPreviewState,
     sftp_state: SftpPaneState,
     latency_ms: Option<u32>,
@@ -147,6 +165,9 @@ impl ActiveSession {
                     self.speed_sample = None;
                     self.sftp_state.last_notice = Some(msg);
                     self.sftp_state.last_error = None;
+                    if self.local_fs_state.is_initialized() {
+                        self.local_fs_state.refresh();
+                    }
                 }
                 SessionEvent::EditorFileProgress {
                     remote_path,
@@ -271,6 +292,7 @@ pub struct RctApp {
     store_error: Option<String>,
     settings: AppSettings,
     show_settings_modal: bool,
+    snow: crate::snow_ui::SnowOverlay,
     temp_cache: TempCache,
     install_mode: InstallMode,
     mcp_config: McpConfig,
@@ -289,12 +311,72 @@ pub struct RctApp {
     delete_profile_confirm: Option<(Uuid, String)>,
     banner_notice: Option<String>,
     pending_outbound_drag: Option<(Uuid, OutboundDragRequest)>,
+    in_app_drag: Option<InAppFileDrag>,
     inject_primary_release: bool,
+
+    // System tray & always-minimize-to-tray behavior
+    tray: crate::tray::SystemTray,
+    hwnd_attached: bool,
+    hidden_in_tray: bool,
+    allow_real_exit: bool,
+
+    // Smooth transition animations & cached status clock
+    last_active_view: ActiveView,
+    view_anim_at: Instant,
+    cached_clock: (Instant, String),
+
+    // Built-in FPS benchmark (--bench-fps)
+    bench_fps: bool,
+    bench_out: Option<PathBuf>,
+    bench_frames_total: usize,
+    bench_last_frame: Option<Instant>,
+    bench_frame_ms: Vec<f64>,
+    bench_cpu_ms: Vec<f64>,
+    bench_started_at: Option<Instant>,
+}
+
+fn ease_out_cubic(started: Instant, duration_secs: f32) -> f32 {
+    let t = (started.elapsed().as_secs_f32() / duration_secs).clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn paint_transition_veil(ctx: &egui::Context, rect: Rect, started: Instant, duration_secs: f32) {
+    let elapsed = started.elapsed().as_secs_f32();
+    if elapsed >= duration_secs || !rect.is_positive() {
+        return;
+    }
+    let eased = ease_out_cubic(started, duration_secs);
+    let veil_a = ((1.0 - eased) * 115.0) as u8;
+    let p = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique(("rct_anim_veil", rect.min.x as i32, rect.min.y as i32)),
+    ));
+    let bg = theme::bg_root();
+    p.rect_filled(
+        rect,
+        CornerRadius::same(6),
+        Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), veil_a),
+    );
+    let bar_w = rect.width() * eased;
+    p.rect_filled(
+        Rect::from_min_size(rect.min, Vec2::new(bar_w, 2.0)),
+        CornerRadius::same(1),
+        Color32::from_rgba_unmultiplied(
+            theme::accent_blue_hover().r(),
+            theme::accent_blue_hover().g(),
+            theme::accent_blue_hover().b(),
+            ((1.0 - eased * 0.65) * 230.0) as u8,
+        ),
+    );
+    ctx.request_repaint();
 }
 
 impl RctApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::install_theme(&cc.egui_ctx);
+    pub fn new_with_bench(
+        cc: &eframe::CreationContext<'_>,
+        bench_fps: bool,
+        bench_out: Option<PathBuf>,
+    ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -315,9 +397,10 @@ impl RctApp {
             .data_dir()
             .map(AppSettings::load_from_dir)
             .unwrap_or_default();
+        theme::install_theme(&cc.egui_ctx, settings.theme);
 
         // Immediately open the "Новый профиль" window on first launch when vault is empty.
-        let initial_form = if store.profiles().is_empty() {
+        let initial_form = if !bench_fps && store.profiles().is_empty() {
             Some(ProfileFormState::new_empty())
         } else {
             None
@@ -338,11 +421,22 @@ impl RctApp {
             mcp_config.clone(),
             Some(cc.egui_ctx.clone()),
         ));
-        let mcp_server = if mcp_config.enabled {
+        let mcp_server = if !bench_fps && mcp_config.enabled {
             McpServerHandle::start(&runtime, Arc::clone(&mcp_state), mcp_config.port).ok()
         } else {
             None
         };
+
+        let tray = if bench_fps {
+            crate::tray::SystemTray::disabled()
+        } else {
+            crate::tray::SystemTray::start(cc.egui_ctx.clone(), settings.language == Language::En)
+        };
+        let now = Instant::now();
+        let clock_str = Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let past_anim = now
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or(now);
 
         let mut app = Self {
             runtime,
@@ -350,6 +444,7 @@ impl RctApp {
             store_error,
             settings,
             show_settings_modal: false,
+            snow: crate::snow_ui::SnowOverlay::new(),
             temp_cache,
             install_mode,
             mcp_config,
@@ -368,13 +463,34 @@ impl RctApp {
             delete_profile_confirm: None,
             banner_notice: None,
             pending_outbound_drag: None,
+            in_app_drag: None,
             inject_primary_release: false,
+            tray,
+            hwnd_attached: false,
+            hidden_in_tray: false,
+            allow_real_exit: bench_fps,
+            last_active_view: ActiveView::Profiles,
+            view_anim_at: past_anim,
+            cached_clock: (now, clock_str),
+            bench_fps,
+            bench_out,
+            bench_frames_total: 0,
+            bench_last_frame: None,
+            bench_frame_ms: Vec::with_capacity(200),
+            bench_cpu_ms: Vec::with_capacity(200),
+            bench_started_at: None,
         };
 
-        if app.settings.auto_check_updates {
+        if !bench_fps && app.settings.auto_check_updates {
             app.start_update_check(cc.egui_ctx.clone());
         }
         app
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.hidden_in_tray = true;
+        self.tray.hide_main_window();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
     fn start_update_check(&mut self, ctx: egui::Context) {
@@ -492,6 +608,7 @@ impl RctApp {
     }
 
     fn save_settings(&self) {
+        self.tray.set_english(self.settings.language == Language::En);
         if let Some(dir) = self.store.data_dir() {
             let _ = self.settings.save_to_dir(dir);
         }
@@ -529,8 +646,18 @@ impl RctApp {
             status: SessionStatus::Connecting,
             split_ratio: 0.49,
             handle,
+            left_tab: LeftPanelTab::Console,
+            last_left_tab: LeftPanelTab::Console,
+            left_tab_anim_at: Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+            local_fs_state: LocalFsState::default(),
             term_state: TerminalWidgetState::default(),
             editor_state: EditorPaneState::default(),
+            last_right_tab: RightPanelTab::Files,
+            right_tab_anim_at: Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
             media_state: MediaPreviewState::default(),
             sftp_state: SftpPaneState::default(),
             latency_ms: None,
@@ -643,7 +770,7 @@ impl RctApp {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_TITLEBAR)
+                    .fill(theme::bg_titlebar())
                     .inner_margin(egui::Margin::symmetric(12, 4)),
             )
             .show(ui, |ui| {
@@ -656,7 +783,7 @@ impl RctApp {
                         Pos2::new(bar_rect.min.x - 12.0, bar_rect.max.y + 3.5),
                         Pos2::new(bar_rect.max.x + 12.0, bar_rect.max.y + 3.5),
                     ],
-                    Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    Stroke::new(1.0, theme::border_subtle()),
                 );
 
                 // Brand mark (logo.png) + RCT + `>_ SSH · SFTP` pill
@@ -694,11 +821,11 @@ impl RctApp {
                     Vec2::new(92.0, 20.0),
                 );
                 let pp = ui.painter_at(pill_rect);
-                pp.rect_filled(pill_rect, CornerRadius::same(5), theme::BG_SURFACE_ALT);
+                pp.rect_filled(pill_rect, CornerRadius::same(5), theme::bg_surface_alt());
                 pp.rect_stroke(
                     pill_rect,
                     CornerRadius::same(5),
-                    Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    Stroke::new(1.0, theme::border_subtle()),
                     egui::StrokeKind::Inside,
                 );
                 pp.text(
@@ -706,7 +833,7 @@ impl RctApp {
                     Align2::CENTER_CENTER,
                     ">_ SSH · SFTP",
                     FontId::monospace(10.5),
-                    theme::TEXT_MUTED,
+                    theme::text_muted(),
                 );
 
                 // Right: minimalist — / □ / × window controls
@@ -747,7 +874,7 @@ impl RctApp {
                 {
                     let p = ui.painter_at(min_rect);
                     if min_resp.hovered() {
-                        p.rect_filled(min_rect, CornerRadius::same(5), theme::BG_SURFACE_ALT);
+                        p.rect_filled(min_rect, CornerRadius::same(5), theme::bg_surface_alt());
                     }
                     let c = min_rect.center();
                     p.line_segment(
@@ -755,9 +882,9 @@ impl RctApp {
                         Stroke::new(
                             1.25,
                             if min_resp.hovered() {
-                                Color32::WHITE
+                                theme::palette().text_strong
                             } else {
-                                theme::TEXT_MUTED
+                                theme::text_muted()
                             },
                         ),
                     );
@@ -766,13 +893,13 @@ impl RctApp {
                 {
                     let p = ui.painter_at(max_rect);
                     if max_resp.hovered() {
-                        p.rect_filled(max_rect, CornerRadius::same(5), theme::BG_SURFACE_ALT);
+                        p.rect_filled(max_rect, CornerRadius::same(5), theme::bg_surface_alt());
                     }
                     let c = max_rect.center();
                     let col = if max_resp.hovered() {
-                        Color32::WHITE
+                        theme::palette().text_strong
                     } else {
-                        theme::TEXT_MUTED
+                        theme::text_muted()
                     };
                     if is_maximized {
                         let back = Rect::from_center_size(
@@ -788,9 +915,9 @@ impl RctApp {
                             front,
                             1.0,
                             if max_resp.hovered() {
-                                theme::BG_SURFACE_ALT
+                                theme::bg_surface_alt()
                             } else {
-                                theme::BG_TITLEBAR
+                                theme::bg_titlebar()
                             },
                         );
                         p.rect_stroke(front, 1.0, Stroke::new(1.1, col), egui::StrokeKind::Inside);
@@ -803,13 +930,13 @@ impl RctApp {
                 {
                     let p = ui.painter_at(close_rect);
                     if close_resp.hovered() {
-                        p.rect_filled(close_rect, CornerRadius::same(5), theme::CLOSE_HOVER_BG);
+                        p.rect_filled(close_rect, CornerRadius::same(5), theme::close_hover_bg());
                     }
                     let c = close_rect.center();
                     let col = if close_resp.hovered() {
                         Color32::WHITE
                     } else {
-                        theme::TEXT_MUTED
+                        theme::text_muted()
                     };
                     let d = 4.3;
                     p.line_segment(
@@ -828,8 +955,14 @@ impl RctApp {
                 if max_resp.clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
                 }
-                if close_resp.clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                if close_resp
+                    .on_hover_text(self.settings.language.t(
+                        "Свернуть в трей (выход — ПКМ по иконке в трее)",
+                        "Minimize to tray (exit via tray right-click menu)",
+                    ))
+                    .clicked()
+                {
+                    self.hide_to_tray(&ctx);
                 }
 
                 // Drag-to-move zone across the entire remaining titlebar
@@ -855,8 +988,8 @@ impl RctApp {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_TABBAR)
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .fill(theme::bg_tabbar())
+                    .stroke(Stroke::new(1.0, theme::border_subtle()))
                     .inner_margin(egui::Margin::symmetric(12, 7)),
             )
             .show(ui, |ui| {
@@ -880,16 +1013,16 @@ impl RctApp {
                 {
                     let p = ui.painter_at(prof_rect);
                     let fill = if prof_active {
-                        theme::BG_SURFACE_ALT
+                        theme::palette().bg_tab_active
                     } else if prof_resp.hovered() {
-                        Color32::from_rgb(24, 33, 49)
+                        theme::palette().bg_tab_hover
                     } else {
                         Color32::TRANSPARENT
                     };
                     let stroke = if prof_active {
-                        Stroke::new(1.0, theme::ACCENT_BLUE)
+                        Stroke::new(1.0, theme::accent_blue())
                     } else if prof_resp.hovered() {
-                        Stroke::new(1.0, theme::BORDER_STRONG)
+                        Stroke::new(1.0, theme::border_strong())
                     } else {
                         Stroke::NONE
                     };
@@ -904,9 +1037,9 @@ impl RctApp {
                         Vec2::splat(14.0),
                     );
                     let col = if prof_active || prof_resp.hovered() {
-                        Color32::WHITE
+                        theme::palette().text_strong
                     } else {
-                        theme::TEXT_MUTED
+                        theme::text_muted()
                     };
                     loader_ui::paint_icon(&p, icon_rect, IconKind::Grid, col);
                     p.text(
@@ -915,9 +1048,9 @@ impl RctApp {
                         lang.t("Профили", "Profiles"),
                         FontId::proportional(13.0),
                         if prof_active || prof_resp.hovered() {
-                            Color32::WHITE
+                            theme::palette().text_strong
                         } else {
-                            theme::TEXT_PRIMARY
+                            theme::text_primary()
                         },
                     );
                 }
@@ -941,18 +1074,18 @@ impl RctApp {
                 {
                     let p = ui.painter_at(mcp_rect);
                     let fill = if mcp_active {
-                        theme::BG_SURFACE_ALT
+                        theme::palette().bg_tab_active
                     } else if mcp_resp.hovered() {
-                        Color32::from_rgb(24, 33, 49)
+                        theme::palette().bg_tab_hover
                     } else {
                         Color32::TRANSPARENT
                     };
                     let stroke = if mcp_active {
-                        Stroke::new(1.0, theme::ACCENT_BLUE)
+                        Stroke::new(1.0, theme::accent_blue())
                     } else if mcp_status.pending_approvals_count > 0 {
-                        Stroke::new(1.0, theme::ACCENT_AMBER)
+                        Stroke::new(1.0, theme::accent_amber())
                     } else if mcp_resp.hovered() {
-                        Stroke::new(1.0, theme::BORDER_STRONG)
+                        Stroke::new(1.0, theme::border_strong())
                     } else {
                         Stroke::NONE
                     };
@@ -967,13 +1100,13 @@ impl RctApp {
                         Vec2::splat(13.5),
                     );
                     let col = if mcp_status.pending_approvals_count > 0 {
-                        theme::ACCENT_AMBER
+                        theme::accent_amber()
                     } else if mcp_status.running {
-                        theme::ACCENT_EMERALD
+                        theme::accent_emerald()
                     } else if mcp_active || mcp_resp.hovered() {
-                        Color32::WHITE
+                        theme::palette().text_strong
                     } else {
-                        theme::TEXT_MUTED
+                        theme::text_muted()
                     };
                     loader_ui::paint_icon(&p, icon_rect, IconKind::Plug, col);
                     p.text(
@@ -982,9 +1115,9 @@ impl RctApp {
                         "MCP",
                         FontId::proportional(13.0),
                         if mcp_active || mcp_resp.hovered() {
-                            Color32::WHITE
+                            theme::palette().text_strong
                         } else {
-                            theme::TEXT_PRIMARY
+                            theme::text_primary()
                         },
                     );
                     if mcp_status.agents_count > 0 {
@@ -992,7 +1125,7 @@ impl RctApp {
                             Pos2::new(mcp_rect.max.x - 14.0, center_y),
                             Vec2::new(18.0, 16.0),
                         );
-                        p.rect_filled(badge_rect, CornerRadius::same(6), theme::ACCENT_EMERALD);
+                        p.rect_filled(badge_rect, CornerRadius::same(6), theme::accent_emerald());
                         p.text(
                             badge_rect.center(),
                             Align2::CENTER_CENTER,
@@ -1004,7 +1137,7 @@ impl RctApp {
                         p.circle_filled(
                             Pos2::new(mcp_rect.max.x - 10.0, center_y),
                             3.0,
-                            theme::ACCENT_EMERALD,
+                            theme::accent_emerald(),
                         );
                     }
                 }
@@ -1016,7 +1149,7 @@ impl RctApp {
                 let div_x = mcp_rect.max.x + 10.0;
                 ui.painter().line_segment(
                     [Pos2::new(div_x, center_y - 12.0), Pos2::new(div_x, center_y + 12.0)],
-                    Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    Stroke::new(1.0, theme::border_subtle()),
                 );
 
                 // ── Middle: Two-line Session Tab Cards + [+] button ──
@@ -1030,9 +1163,9 @@ impl RctApp {
                 for sess in &self.sessions {
                     let is_active = self.active_view == ActiveView::Session(sess.tab_id);
                     let dot_color = match sess.status {
-                        SessionStatus::Connected => theme::ACCENT_EMERALD,
-                        SessionStatus::Connecting => theme::ACCENT_AMBER,
-                        SessionStatus::Error(_) | SessionStatus::Disconnected(_) => theme::ACCENT_RED,
+                        SessionStatus::Connected => theme::accent_emerald(),
+                        SessionStatus::Connecting => theme::accent_amber(),
+                        SessionStatus::Error(_) | SessionStatus::Disconnected(_) => theme::accent_red(),
                     };
 
                     let sub_label = format!("({})", sess.endpoint);
@@ -1078,16 +1211,16 @@ impl RctApp {
 
                     let tp = ui.painter_at(tab_rect);
                     let bg = if is_active {
-                        theme::BG_SURFACE_ALT
+                        theme::palette().bg_tab_active
                     } else if tab_resp.hovered() {
-                        Color32::from_rgb(23, 32, 47)
+                        theme::palette().bg_tab_hover
                     } else {
-                        theme::BG_SURFACE
+                        theme::bg_surface()
                     };
                     let stroke = if is_active {
-                        Stroke::new(1.0, Color32::from_rgb(56, 86, 138))
+                        Stroke::new(1.0, theme::palette().border_tab_active)
                     } else {
-                        Stroke::new(1.0, theme::BORDER_SUBTLE)
+                        Stroke::new(1.0, theme::border_subtle())
                     };
                     tp.rect_filled(tab_rect, CornerRadius::same(9), bg);
                     tp.rect_stroke(tab_rect, CornerRadius::same(9), stroke, egui::StrokeKind::Inside);
@@ -1100,7 +1233,7 @@ impl RctApp {
                                 Pos2::new(tab_rect.min.x + 12.0, line_y),
                                 Pos2::new(tab_rect.max.x - 12.0, line_y),
                             ],
-                            Stroke::new(2.0, theme::ACCENT_BLUE_HOVER),
+                            Stroke::new(2.0, theme::accent_blue_hover()),
                         );
                     }
 
@@ -1125,9 +1258,9 @@ impl RctApp {
                         &sess.title,
                         title_font.clone(),
                         if is_active {
-                            Color32::WHITE
+                            theme::palette().text_strong
                         } else {
-                            theme::TEXT_PRIMARY
+                            theme::text_primary()
                         },
                     );
                     cp.text(
@@ -1135,7 +1268,7 @@ impl RctApp {
                         Align2::LEFT_CENTER,
                         sub_label,
                         sub_font.clone(),
-                        theme::TEXT_MUTED,
+                        theme::text_muted(),
                     );
 
                     // Mini terminal icon
@@ -1146,7 +1279,7 @@ impl RctApp {
                         if is_active {
                             Color32::from_rgb(160, 178, 204)
                         } else {
-                            theme::TEXT_MUTED
+                            theme::text_muted()
                         },
                     );
 
@@ -1160,9 +1293,9 @@ impl RctApp {
                     }
                     let xc = close_x_rect.center();
                     let xcol = if x_resp.hovered() {
-                        Color32::from_rgb(254, 202, 202)
+                        theme::palette().text_danger
                     } else {
-                        theme::TEXT_MUTED
+                        theme::text_muted()
                     };
                     tp.line_segment(
                         [Pos2::new(xc.x - 3.5, xc.y - 3.5), Pos2::new(xc.x + 3.5, xc.y + 3.5)],
@@ -1196,9 +1329,9 @@ impl RctApp {
                         plus_rect,
                         CornerRadius::same(8),
                         if plus_resp.hovered() {
-                            theme::BG_SURFACE_ALT
+                            theme::bg_surface_alt()
                         } else {
-                            theme::BG_SURFACE
+                            theme::bg_surface()
                         },
                     );
                     pp.rect_stroke(
@@ -1207,9 +1340,9 @@ impl RctApp {
                         Stroke::new(
                             1.0,
                             if plus_resp.hovered() {
-                                theme::BORDER_STRONG
+                                theme::border_strong()
                             } else {
-                                theme::BORDER_SUBTLE
+                                theme::border_subtle()
                             },
                         ),
                         egui::StrokeKind::Inside,
@@ -1218,7 +1351,7 @@ impl RctApp {
                     let pcol = if plus_resp.hovered() {
                         Color32::WHITE
                     } else {
-                        theme::TEXT_MUTED
+                        theme::text_muted()
                     };
                     pp.line_segment(
                         [Pos2::new(pc.x - 4.5, pc.y), Pos2::new(pc.x + 4.5, pc.y)],
@@ -1241,7 +1374,13 @@ impl RctApp {
 
     fn show_bottom_status_bar(&mut self, ui: &mut egui::Ui) {
         let lang = self.settings.language;
-        let now_str = Local::now().format("%Y-%m-%d %H:%M").to_string();
+        if self.cached_clock.0.elapsed() >= std::time::Duration::from_secs(5) {
+            self.cached_clock = (
+                Instant::now(),
+                Local::now().format("%Y-%m-%d %H:%M").to_string(),
+            );
+        }
+        let now_str = self.cached_clock.1.clone();
 
         let (conn_label, conn_color, ping_ms, speed_text) = match self.active_view {
             ActiveView::Session(tab_id) => {
@@ -1253,7 +1392,7 @@ impl RctApp {
                                 lang.t("Подключено к", "Connected to"),
                                 sess.endpoint
                             ),
-                            theme::TEXT_MUTED,
+                            theme::text_muted(),
                         ),
                         SessionStatus::Connecting => (
                             format!(
@@ -1261,15 +1400,15 @@ impl RctApp {
                                 lang.t("Подключение к", "Connecting to"),
                                 sess.endpoint
                             ),
-                            theme::ACCENT_AMBER,
+                            theme::accent_amber(),
                         ),
                         SessionStatus::Disconnected(_) => (
                             format!("{}: {}", lang.t("Отключено", "Disconnected"), sess.endpoint),
-                            theme::ACCENT_AMBER,
+                            theme::accent_amber(),
                         ),
                         SessionStatus::Error(_) => (
                             format!("{}: {}", lang.t("Ошибка", "Error"), sess.endpoint),
-                            theme::ACCENT_RED,
+                            theme::accent_red(),
                         ),
                     };
                     let spd = if sess.transfer_speed_bps >= 1.0 {
@@ -1286,7 +1425,7 @@ impl RctApp {
                     };
                     (lbl, col, ping, spd)
                 } else {
-                    (lang.t("Готово", "Ready").to_owned(), theme::TEXT_MUTED, None, None)
+                    (lang.t("Готово", "Ready").to_owned(), theme::text_muted(), None, None)
                 }
             }
             ActiveView::Mcp => {
@@ -1304,9 +1443,9 @@ impl RctApp {
                     lang.t("MCP: остановлен", "MCP: stopped").to_owned()
                 };
                 let col = if st.running {
-                    theme::ACCENT_EMERALD
+                    theme::accent_emerald()
                 } else {
-                    theme::TEXT_MUTED
+                    theme::text_muted()
                 };
                 (lbl, col, None, None)
             }
@@ -1318,7 +1457,7 @@ impl RctApp {
                     lang.t("Сессий", "Sessions"),
                     self.sessions.len()
                 ),
-                theme::TEXT_MUTED,
+                theme::text_muted(),
                 None,
                 None,
             ),
@@ -1329,7 +1468,7 @@ impl RctApp {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_STATUSBAR)
+                    .fill(theme::bg_statusbar())
                     .inner_margin(egui::Margin::symmetric(14, 5)),
             )
             .show(ui, |ui| {
@@ -1342,7 +1481,7 @@ impl RctApp {
                         Pos2::new(bar_rect.min.x - 14.0, bar_rect.min.y - 4.5),
                         Pos2::new(bar_rect.max.x + 14.0, bar_rect.min.y - 4.5),
                     ],
-                    Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    Stroke::new(1.0, theme::border_subtle()),
                 );
 
                 // Right-side deterministic custom-painted SSH console font size control
@@ -1371,7 +1510,7 @@ impl RctApp {
                 let label_galley = ui.painter().layout_no_wrap(
                     font_label.to_owned(),
                     FontId::proportional(11.0),
-                    theme::TEXT_MUTED,
+                    theme::text_muted(),
                 );
                 let label_x = pill_rect.min.x - 8.0 - label_galley.size().x;
 
@@ -1398,11 +1537,11 @@ impl RctApp {
                     .on_hover_text("Увеличить шрифт консоли (+0.5 px)");
 
                 let pp = ui.painter_at(pill_rect);
-                pp.rect_filled(pill_rect, CornerRadius::same(6), theme::BG_SURFACE);
+                pp.rect_filled(pill_rect, CornerRadius::same(6), theme::bg_surface());
                 pp.rect_stroke(
                     pill_rect,
                     CornerRadius::same(6),
-                    Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    Stroke::new(1.0, theme::border_subtle()),
                     egui::StrokeKind::Inside,
                 );
 
@@ -1416,11 +1555,11 @@ impl RctApp {
                             sw: 5,
                             se: 0,
                         },
-                        theme::BG_SURFACE_ALT,
+                        theme::bg_surface_alt(),
                     );
                 }
                 if val_resp.hovered() {
-                    pp.rect_filled(val_rect.shrink(1.0), CornerRadius::ZERO, theme::BG_SURFACE_ALT);
+                    pp.rect_filled(val_rect.shrink(1.0), CornerRadius::ZERO, theme::bg_surface_alt());
                 }
                 if plus_resp.hovered() {
                     pp.rect_filled(
@@ -1431,7 +1570,7 @@ impl RctApp {
                             sw: 0,
                             se: 5,
                         },
-                        theme::BG_SURFACE_ALT,
+                        theme::bg_surface_alt(),
                     );
                 }
 
@@ -1441,14 +1580,14 @@ impl RctApp {
                         Pos2::new(minus_rect.max.x, pill_rect.min.y + 4.0),
                         Pos2::new(minus_rect.max.x, pill_rect.max.y - 4.0),
                     ],
-                    Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    Stroke::new(1.0, theme::border_subtle()),
                 );
                 pp.line_segment(
                     [
                         Pos2::new(val_rect.max.x, pill_rect.min.y + 4.0),
                         Pos2::new(val_rect.max.x, pill_rect.max.y - 4.0),
                     ],
-                    Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    Stroke::new(1.0, theme::border_subtle()),
                 );
 
                 pp.text(
@@ -1457,9 +1596,9 @@ impl RctApp {
                     "−",
                     FontId::proportional(13.0),
                     if minus_resp.hovered() {
-                        Color32::WHITE
+                        theme::palette().text_strong
                     } else {
-                        theme::TEXT_PRIMARY
+                        theme::text_primary()
                     },
                 );
                 pp.text(
@@ -1468,9 +1607,9 @@ impl RctApp {
                     format!("{:.1} px", self.settings.terminal_font_size),
                     FontId::monospace(10.5),
                     if val_resp.hovered() {
-                        Color32::WHITE
+                        theme::palette().text_strong
                     } else {
-                        theme::TEXT_PRIMARY
+                        theme::text_primary()
                     },
                 );
                 pp.text(
@@ -1479,9 +1618,9 @@ impl RctApp {
                     "+",
                     FontId::proportional(13.0),
                     if plus_resp.hovered() {
-                        Color32::WHITE
+                        theme::palette().text_strong
                     } else {
-                        theme::TEXT_PRIMARY
+                        theme::text_primary()
                     },
                 );
 
@@ -1490,7 +1629,7 @@ impl RctApp {
                     Align2::LEFT_CENTER,
                     font_label,
                     FontId::proportional(11.0),
-                    theme::TEXT_MUTED,
+                    theme::text_muted(),
                 );
 
                 let mut font_changed = false;
@@ -1530,13 +1669,13 @@ impl RctApp {
                 left_ui.label(egui::RichText::new(conn_label).size(11.0).color(conn_color));
 
                 if let Some(ms) = ping_ms {
-                    left_ui.label(egui::RichText::new("•").size(11.0).color(theme::BORDER_STRONG));
+                    left_ui.label(egui::RichText::new("•").size(11.0).color(theme::border_strong()));
                     let ping_col = if ms < 80 {
-                        theme::ACCENT_EMERALD
+                        theme::accent_emerald()
                     } else if ms < 200 {
-                        theme::ACCENT_AMBER
+                        theme::accent_amber()
                     } else {
-                        theme::ACCENT_RED
+                        theme::accent_red()
                     };
                     let ping_txt = match lang {
                         Language::Ru => format!("Пинг: {ms} мс"),
@@ -1551,11 +1690,11 @@ impl RctApp {
                 }
 
                 if let Some(spd) = speed_text {
-                    left_ui.label(egui::RichText::new("•").size(11.0).color(theme::BORDER_STRONG));
+                    left_ui.label(egui::RichText::new("•").size(11.0).color(theme::border_strong()));
                     let spd_col = if spd == "0 B/s" {
-                        theme::TEXT_MUTED
+                        theme::text_muted()
                     } else {
-                        theme::ACCENT_BLUE_HOVER
+                        theme::accent_blue_hover()
                     };
                     left_ui.label(
                         egui::RichText::new(format!("{}: {spd}", lang.t("Скорость", "Speed")))
@@ -1565,8 +1704,8 @@ impl RctApp {
                 }
 
                 let mcp_st = self.mcp_state.status_snapshot();
-                if mcp_st.running {
-                    left_ui.label(egui::RichText::new("•").size(11.0).color(theme::BORDER_STRONG));
+                if mcp_st.running && self.active_view != ActiveView::Mcp {
+                    left_ui.label(egui::RichText::new("•").size(11.0).color(theme::border_strong()));
                     let mcp_lbl = if mcp_st.agents_count > 0 {
                         format!("MCP :{} ({})", mcp_st.bound_port, mcp_st.agents_count)
                     } else {
@@ -1576,16 +1715,16 @@ impl RctApp {
                         egui::RichText::new(mcp_lbl)
                             .monospace()
                             .size(10.5)
-                            .color(theme::ACCENT_EMERALD),
+                            .color(theme::accent_emerald()),
                     );
                 }
 
-                left_ui.label(egui::RichText::new("•").size(11.0).color(theme::BORDER_STRONG));
+                left_ui.label(egui::RichText::new("•").size(11.0).color(theme::border_strong()));
                 left_ui.label(
                     egui::RichText::new(now_str)
                         .monospace()
                         .size(10.5)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 );
             });
     }
@@ -1598,7 +1737,7 @@ impl RctApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_ROOT)
+                    .fill(theme::bg_root())
                     .inner_margin(egui::Margin::same(22)),
             )
             .show(ui, |ui| {
@@ -1609,11 +1748,11 @@ impl RctApp {
                         egui::RichText::new(lang.t("Профили подключений", "Connection Profiles"))
                             .size(20.0)
                             .strong()
-                            .color(theme::TEXT_PRIMARY),
+                            .color(theme::text_primary()),
                     );
                     egui::Frame::new()
-                        .fill(theme::BG_SURFACE_ALT)
-                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                        .fill(theme::bg_surface_alt())
+                        .stroke(Stroke::new(1.0, theme::border_subtle()))
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(egui::Margin::symmetric(7, 2))
                         .show(ui, |ui| {
@@ -1621,7 +1760,7 @@ impl RctApp {
                                 egui::RichText::new(self.store.profiles().len().to_string())
                                     .monospace()
                                     .size(11.5)
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                             );
                         });
 
@@ -1677,7 +1816,7 @@ impl RctApp {
                             &ui.painter_at(s_icon_rect),
                             s_icon_rect,
                             IconKind::Search,
-                            theme::TEXT_MUTED,
+                            theme::text_muted(),
                         );
                     });
                 });
@@ -1685,8 +1824,8 @@ impl RctApp {
                 if let Some(ref err) = self.store_error {
                     ui.add_space(10.0);
                     egui::Frame::new()
-                        .fill(theme::ACCENT_RED_BG)
-                        .stroke(Stroke::new(1.0, theme::ACCENT_RED))
+                        .fill(theme::accent_red_bg())
+                        .stroke(Stroke::new(1.0, theme::accent_red()))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(egui::Margin::same(10))
                         .show(ui, |ui| {
@@ -1699,7 +1838,7 @@ impl RctApp {
 
                 if let Some(ref notice) = self.banner_notice {
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new(notice).color(theme::ACCENT_EMERALD));
+                    ui.label(egui::RichText::new(notice).color(theme::accent_emerald()));
                 }
 
                 ui.add_space(16.0);
@@ -1738,7 +1877,7 @@ impl RctApp {
                                     } else {
                                         "Попробуйте изменить поисковый запрос."
                                     })
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                                 );
                                 ui.add_space(14.0);
                                 if q.is_empty()
@@ -1769,12 +1908,12 @@ impl RctApp {
                                         ap.rect_filled(
                                             av_rect,
                                             CornerRadius::same(9),
-                                            Color32::from_rgb(26, 36, 54),
+                                            theme::palette().bg_avatar,
                                         );
                                         ap.rect_stroke(
                                             av_rect,
                                             CornerRadius::same(9),
-                                            Stroke::new(1.0, theme::BORDER_STRONG),
+                                            Stroke::new(1.0, theme::border_strong()),
                                             egui::StrokeKind::Inside,
                                         );
                                         let initials: String = profile
@@ -1794,7 +1933,7 @@ impl RctApp {
                                             Align2::CENTER_CENTER,
                                             av_label,
                                             FontId::proportional(13.5),
-                                            theme::ACCENT_BLUE_HOVER,
+                                            theme::accent_blue_hover(),
                                         );
 
                                         ui.add_space(6.0);
@@ -1806,7 +1945,7 @@ impl RctApp {
                                                     egui::RichText::new(&profile.name)
                                                         .size(15.0)
                                                         .strong()
-                                                        .color(theme::TEXT_PRIMARY),
+                                                        .color(theme::text_primary()),
                                                 );
                                                 egui::Frame::new()
                                                     .fill(Color32::from_rgba_unmultiplied(
@@ -1824,7 +1963,7 @@ impl RctApp {
                                                         ui.label(
                                                             egui::RichText::new("AES-256")
                                                                 .size(10.0)
-                                                                .color(theme::ACCENT_EMERALD),
+                                                                .color(theme::accent_emerald()),
                                                         );
                                                     });
                                             });
@@ -1832,7 +1971,7 @@ impl RctApp {
                                                 egui::RichText::new(profile.endpoint_label())
                                                     .monospace()
                                                     .size(12.0)
-                                                    .color(theme::TEXT_MUTED),
+                                                    .color(theme::text_muted()),
                                             );
                                             if let Some(ts) = profile.last_connected_at
                                                 && let Some(dt_utc) =
@@ -1845,7 +1984,7 @@ impl RctApp {
                                                         local.format("%Y-%m-%d %H:%M")
                                                     ))
                                                     .size(11.0)
-                                                    .color(theme::TEXT_MUTED),
+                                                    .color(theme::text_muted()),
                                                 );
                                             }
                                         });
@@ -1921,7 +2060,7 @@ impl RctApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_ROOT)
+                    .fill(theme::bg_root())
                     .inner_margin(egui::Margin {
                         left: 12,
                         right: 12,
@@ -1982,7 +2121,7 @@ impl RctApp {
                             Pos2::new(cx, splitter_rect.min.y + 8.0),
                             Pos2::new(cx, splitter_rect.max.y - 8.0),
                         ],
-                        Stroke::new(2.0, theme::ACCENT_BLUE),
+                        Stroke::new(2.0, theme::accent_blue()),
                     );
                 }
                 for dy in [-8.0, 0.0, 8.0] {
@@ -1990,9 +2129,9 @@ impl RctApp {
                         Pos2::new(cx, cy + dy),
                         1.6,
                         if active_splitter {
-                            theme::ACCENT_BLUE_HOVER
+                            theme::accent_blue_hover()
                         } else {
-                            theme::BORDER_STRONG
+                            theme::border_strong()
                         },
                     );
                 }
@@ -2000,9 +2139,22 @@ impl RctApp {
                 let connected = matches!(sess.status, SessionStatus::Connected);
                 let any_modal_open = outer_modal_open
                     || sess.sftp_state.has_open_modal()
-                    || sess.editor_state.has_open_modal();
+                    || sess.editor_state.has_open_modal()
+                    || sess.local_fs_state.has_open_modal();
 
-                // ── Left Pane: ALWAYS SSH Console (never covered by editor!) ──
+                // Register main session card edges for subtle New Year snow caps
+                self.snow.register_surface(left_rect, 101);
+                self.snow.register_surface(right_rect, 202);
+
+                let in_app_drag_active = matches!(
+                    self.in_app_drag,
+                    Some(InAppFileDrag::LocalToRemote { tab_id: t, .. })
+                        | Some(InAppFileDrag::RemoteToLocal { tab_id: t, .. })
+                        if t == tab_id
+                );
+                let lang = self.settings.language;
+
+                // ── Left Pane: Tab switcher (SSH Console | Local Device Files) ──
                 let mut left_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .id_salt(("left_ssh_pane", tab_id))
@@ -2011,99 +2163,157 @@ impl RctApp {
                 );
                 left_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
 
-                match &sess.status {
-                    SessionStatus::Connecting => {
-                        egui::Frame::new()
-                            .fill(theme::BG_SURFACE)
-                            .stroke(Stroke::new(1.0, theme::ACCENT_AMBER))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 8))
-                            .show(&mut left_ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "Подключение к {}...",
-                                            sess.endpoint
-                                        ))
-                                        .color(theme::ACCENT_AMBER),
-                                    );
-                                });
-                            });
-                        left_ui.add_space(6.0);
-                    }
-                    SessionStatus::Error(err) => {
-                        let err_msg = err.clone();
-                        let pid = sess.profile_id;
-                        egui::Frame::new()
-                            .fill(theme::ACCENT_RED_BG)
-                            .stroke(Stroke::new(1.0, theme::ACCENT_RED))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::same(10))
-                            .show(&mut left_ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(&err_msg)
-                                        .color(Color32::from_rgb(254, 202, 202))
-                                        .strong(),
-                                );
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    if ui.add(theme::primary_button("Переподключить")).clicked() {
-                                        reconnect_req = true;
-                                    }
-                                    if ui.button("Редактировать профиль").clicked() {
-                                        edit_profile_req = Some(pid);
-                                    }
-                                });
-                            });
-                        left_ui.add_space(6.0);
-                    }
-                    SessionStatus::Disconnected(reason) => {
-                        let msg = reason.clone();
-                        egui::Frame::new()
-                            .fill(theme::BG_SURFACE)
-                            .stroke(Stroke::new(1.0, theme::ACCENT_AMBER))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::same(10))
-                            .show(&mut left_ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!("Отключено: {msg}"))
-                                            .color(theme::ACCENT_AMBER),
-                                    );
-                                    if ui.add(theme::primary_button("Переподключить")).clicked() {
-                                        reconnect_req = true;
-                                    }
-                                });
-                            });
-                        left_ui.add_space(6.0);
-                    }
-                    SessionStatus::Connected => {}
-                }
-
-                let hint = match &sess.status {
-                    SessionStatus::Connecting => Some("Подключение..."),
-                    SessionStatus::Disconnected(_) => Some("Отключено"),
-                    SessionStatus::Error(_) => Some("Ошибка соединения"),
-                    SessionStatus::Connected => None,
+                let local_count = if sess.local_fs_state.is_initialized() {
+                    Some(sess.local_fs_state.entries.len())
+                } else {
+                    None
                 };
-
-                let lang = self.settings.language;
-                if terminal_ui::show_terminal(
+                local_fs_ui::show_left_panel_tabs(
                     &mut left_ui,
-                    egui::Id::unique(("term_pane", sess.tab_id)),
-                    &sess.handle.pty_parser,
-                    &sess.handle.pty_tx,
-                    &mut sess.term_state,
-                    &sess.subtitle,
-                    sess.latency_ms,
-                    settings_snapshot.terminal_font_size,
-                    connected,
-                    any_modal_open,
-                    hint,
+                    egui::Id::unique(("left_panel_tabs", sess.tab_id)),
+                    &mut sess.left_tab,
+                    local_count,
                     lang,
-                ) {
-                    open_settings_req = true;
+                );
+                if sess.left_tab != sess.last_left_tab {
+                    sess.last_left_tab = sess.left_tab;
+                    sess.left_tab_anim_at = Instant::now();
+                }
+                paint_transition_veil(
+                    ui.ctx(),
+                    Rect::from_min_max(Pos2::new(left_rect.min.x, left_rect.min.y + 38.0), left_rect.max),
+                    sess.left_tab_anim_at,
+                    0.16,
+                );
+
+                match sess.left_tab {
+                    LeftPanelTab::Console => {
+                        match &sess.status {
+                            SessionStatus::Connecting => {
+                                egui::Frame::new()
+                                    .fill(theme::bg_surface())
+                                    .stroke(Stroke::new(1.0, theme::accent_amber()))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(12, 8))
+                                    .show(&mut left_ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Подключение к {}...",
+                                                    sess.endpoint
+                                                ))
+                                                .color(theme::accent_amber()),
+                                            );
+                                        });
+                                    });
+                                left_ui.add_space(6.0);
+                            }
+                            SessionStatus::Error(err) => {
+                                let err_msg = err.clone();
+                                let pid = sess.profile_id;
+                                egui::Frame::new()
+                                    .fill(theme::accent_red_bg())
+                                    .stroke(Stroke::new(1.0, theme::accent_red()))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::same(10))
+                                    .show(&mut left_ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&err_msg)
+                                                .color(Color32::from_rgb(254, 202, 202))
+                                                .strong(),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(theme::primary_button("Переподключить"))
+                                                .clicked()
+                                            {
+                                                reconnect_req = true;
+                                            }
+                                            if ui.button("Редактировать профиль").clicked() {
+                                                edit_profile_req = Some(pid);
+                                            }
+                                        });
+                                    });
+                                left_ui.add_space(6.0);
+                            }
+                            SessionStatus::Disconnected(reason) => {
+                                let msg = reason.clone();
+                                egui::Frame::new()
+                                    .fill(theme::bg_surface())
+                                    .stroke(Stroke::new(1.0, theme::accent_amber()))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::same(10))
+                                    .show(&mut left_ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!("Отключено: {msg}"))
+                                                    .color(theme::accent_amber()),
+                                            );
+                                            if ui
+                                                .add(theme::primary_button("Переподключить"))
+                                                .clicked()
+                                            {
+                                                reconnect_req = true;
+                                            }
+                                        });
+                                    });
+                                left_ui.add_space(6.0);
+                            }
+                            SessionStatus::Connected => {}
+                        }
+
+                        let hint = match &sess.status {
+                            SessionStatus::Connecting => Some("Подключение..."),
+                            SessionStatus::Disconnected(_) => Some("Отключено"),
+                            SessionStatus::Error(_) => Some("Ошибка соединения"),
+                            SessionStatus::Connected => None,
+                        };
+
+                        if terminal_ui::show_terminal(
+                            &mut left_ui,
+                            egui::Id::unique(("term_pane", sess.tab_id)),
+                            &sess.handle.pty_parser,
+                            &sess.handle.pty_tx,
+                            &mut sess.term_state,
+                            &sess.subtitle,
+                            sess.latency_ms,
+                            settings_snapshot.terminal_font_size,
+                            connected,
+                            any_modal_open,
+                            hint,
+                            lang,
+                        ) {
+                            open_settings_req = true;
+                        }
+                    }
+                    LeftPanelTab::LocalFiles => {
+                        let local_actions = local_fs_ui::show_local_fs_pane(
+                            &mut left_ui,
+                            egui::Id::unique(("local_fs_pane", sess.tab_id)),
+                            &mut sess.local_fs_state,
+                            connected,
+                            in_app_drag_active,
+                            lang,
+                        );
+                        for act in local_actions {
+                            match act {
+                                LocalFsUiAction::UploadToServer(items) => {
+                                    let _ = sess.handle.sftp_tx.send(SftpCommand::UploadMany {
+                                        items,
+                                        remote_parent_dir: sess.sftp_state.current_path.clone(),
+                                    });
+                                }
+                                LocalFsUiAction::StartInAppDrag(items) => {
+                                    self.in_app_drag = Some(InAppFileDrag::LocalToRemote {
+                                        tab_id: sess.tab_id,
+                                        items,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // ── Right Pane: SFTP Files + Non-Blocking Editor & Media Preview Tabs ──
@@ -2125,7 +2335,18 @@ impl RctApp {
                     sess.sftp_state.entries.len(),
                     lang,
                 );
+                if sess.editor_state.active_right_tab != sess.last_right_tab {
+                    sess.last_right_tab = sess.editor_state.active_right_tab;
+                    sess.right_tab_anim_at = Instant::now();
+                }
+                paint_transition_veil(
+                    ui.ctx(),
+                    Rect::from_min_max(Pos2::new(right_rect.min.x, right_rect.min.y + 38.0), right_rect.max),
+                    sess.right_tab_anim_at,
+                    0.16,
+                );
 
+                let local_files_visible = sess.left_tab == LeftPanelTab::LocalFiles;
                 match sess.editor_state.active_right_tab {
                     RightPanelTab::Files => {
                         let sftp_actions = sftp_ui::show_sftp_pane(
@@ -2136,6 +2357,8 @@ impl RctApp {
                             &sess.handle.pty_tx,
                             connected,
                             has_top_tabs,
+                            local_files_visible,
+                            in_app_drag_active,
                             &settings_snapshot,
                             lang,
                         );
@@ -2191,6 +2414,24 @@ impl RctApp {
                                 }
                                 SftpUiAction::StartOutboundDrag(req) => {
                                     self.pending_outbound_drag = Some((sess.tab_id, req));
+                                }
+                                SftpUiAction::StartInAppDrag(items) => {
+                                    self.in_app_drag = Some(InAppFileDrag::RemoteToLocal {
+                                        tab_id: sess.tab_id,
+                                        items,
+                                    });
+                                }
+                                SftpUiAction::DownloadManyToLocalDir(items) => {
+                                    sess.local_fs_state.ensure_initialized();
+                                    let _ = sess.handle.sftp_tx.send(
+                                        SftpCommand::DownloadManyToDir {
+                                            items,
+                                            local_parent_dir: sess
+                                                .local_fs_state
+                                                .current_path
+                                                .clone(),
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -2254,6 +2495,240 @@ impl RctApp {
                         }
                     }
                 }
+
+                // ── In-app Drag & Drop overlay & completion (Local <-> Remote) ──
+                let active_drag_for_tab = matches!(
+                    self.in_app_drag,
+                    Some(InAppFileDrag::LocalToRemote { tab_id: t, .. })
+                        | Some(InAppFileDrag::RemoteToLocal { tab_id: t, .. })
+                        if t == tab_id
+                );
+                if active_drag_for_tab {
+                    let (primary_down, ptr_pos) = ui.ctx().input(|i| {
+                        (
+                            i.pointer.primary_down(),
+                            i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                        )
+                    });
+                    let content_rect = ui.ctx().content_rect();
+                    let overlay = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Tooltip,
+                        egui::Id::unique("rct_in_app_drag_overlay"),
+                    ));
+
+                    if primary_down {
+                        if let Some(pos) = ptr_pos {
+                            match &self.in_app_drag {
+                                Some(InAppFileDrag::LocalToRemote { items, .. }) => {
+                                    let over_right = right_rect.contains(pos)
+                                        && sess.editor_state.active_right_tab
+                                            == RightPanelTab::Files;
+                                    if connected
+                                        && sess.editor_state.active_right_tab
+                                            == RightPanelTab::Files
+                                    {
+                                        let alpha = if over_right { 52 } else { 20 };
+                                        overlay.rect_filled(
+                                            right_rect.shrink(3.0),
+                                            CornerRadius::same(10),
+                                            Color32::from_rgba_unmultiplied(37, 99, 235, alpha),
+                                        );
+                                        overlay.rect_stroke(
+                                            right_rect.shrink(3.0),
+                                            CornerRadius::same(10),
+                                            Stroke::new(
+                                                if over_right { 2.2 } else { 1.2 },
+                                                theme::accent_blue_hover(),
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        if over_right {
+                                            let drop_lbl = format!(
+                                                "{} {}",
+                                                lang.t(
+                                                    "Отпустите для загрузки в",
+                                                    "Drop to upload into"
+                                                ),
+                                                sess.sftp_state.current_path
+                                            );
+                                            overlay.text(
+                                                right_rect.center(),
+                                                Align2::CENTER_CENTER,
+                                                drop_lbl,
+                                                FontId::proportional(14.5),
+                                                theme::palette().text_strong,
+                                            );
+                                        }
+                                    }
+                                    let badge = if items.len() == 1 {
+                                        format!("↑ {}", items[0].1)
+                                    } else {
+                                        format!(
+                                            "↑ {} {}",
+                                            items.len(),
+                                            lang.t("объектов", "items")
+                                        )
+                                    };
+                                    let brect = Rect::from_min_size(
+                                        pos + Vec2::new(14.0, 14.0),
+                                        Vec2::new((badge.len() as f32 * 7.8 + 26.0).clamp(90.0, 320.0), 28.0),
+                                    );
+                                    overlay.rect_filled(
+                                        brect,
+                                        CornerRadius::same(7),
+                                        Color32::from_rgba_unmultiplied(20, 32, 54, 240),
+                                    );
+                                    overlay.rect_stroke(
+                                        brect,
+                                        CornerRadius::same(7),
+                                        Stroke::new(1.2, theme::accent_blue_hover()),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    overlay.text(
+                                        brect.center(),
+                                        Align2::CENTER_CENTER,
+                                        badge,
+                                        FontId::proportional(12.5),
+                                        Color32::WHITE,
+                                    );
+                                }
+                                Some(InAppFileDrag::RemoteToLocal { items, .. }) => {
+                                    // If pointer leaves the app window, fall back seamlessly to Win32 OLE drag!
+                                    if !content_rect.shrink(2.0).contains(pos) {
+                                        if let Some(InAppFileDrag::RemoteToLocal {
+                                            tab_id: t,
+                                            items,
+                                        }) = self.in_app_drag.take()
+                                        {
+                                            let out_items = items
+                                                .into_iter()
+                                                .map(|(remote_path, display_name, is_dir)| {
+                                                    crate::win_drag::OutboundDragItem {
+                                                        remote_path,
+                                                        display_name,
+                                                        is_dir,
+                                                    }
+                                                })
+                                                .collect();
+                                            self.pending_outbound_drag = Some((
+                                                t,
+                                                OutboundDragRequest { items: out_items },
+                                            ));
+                                        }
+                                    } else {
+                                        let over_left = left_rect.contains(pos)
+                                            && sess.left_tab == LeftPanelTab::LocalFiles;
+                                        if connected && sess.left_tab == LeftPanelTab::LocalFiles {
+                                            let alpha = if over_left { 48 } else { 18 };
+                                            overlay.rect_filled(
+                                                left_rect.shrink(3.0),
+                                                CornerRadius::same(10),
+                                                Color32::from_rgba_unmultiplied(
+                                                    34, 197, 94, alpha,
+                                                ),
+                                            );
+                                            overlay.rect_stroke(
+                                                left_rect.shrink(3.0),
+                                                CornerRadius::same(10),
+                                                Stroke::new(
+                                                    if over_left { 2.2 } else { 1.2 },
+                                                    theme::accent_emerald(),
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            if over_left {
+                                                let drop_lbl = format!(
+                                                    "{} {}",
+                                                    lang.t(
+                                                        "Отпустите для скачивания в",
+                                                        "Drop to download into"
+                                                    ),
+                                                    sess.local_fs_state.current_path.display()
+                                                );
+                                                overlay.text(
+                                                    left_rect.center(),
+                                                    Align2::CENTER_CENTER,
+                                                    drop_lbl,
+                                                    FontId::proportional(14.0),
+                                                    theme::palette().text_strong,
+                                                );
+                                            }
+                                        }
+                                        let badge = if items.len() == 1 {
+                                            format!("↓ {}", items[0].1)
+                                        } else {
+                                            format!(
+                                                "↓ {} {}",
+                                                items.len(),
+                                                lang.t("объектов", "items")
+                                            )
+                                        };
+                                        let brect = Rect::from_min_size(
+                                            pos + Vec2::new(14.0, 14.0),
+                                            Vec2::new((badge.len() as f32 * 7.8 + 26.0).clamp(90.0, 320.0), 28.0),
+                                        );
+                                        overlay.rect_filled(
+                                            brect,
+                                            CornerRadius::same(7),
+                                            Color32::from_rgba_unmultiplied(16, 40, 32, 240),
+                                        );
+                                        overlay.rect_stroke(
+                                            brect,
+                                            CornerRadius::same(7),
+                                            Stroke::new(1.2, theme::accent_emerald()),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        overlay.text(
+                                            brect.center(),
+                                            Align2::CENTER_CENTER,
+                                            badge,
+                                            FontId::proportional(12.5),
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                }
+                                None => {}
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                    } else if let Some(drag) = self.in_app_drag.take()
+                        && let Some(pos) = ptr_pos
+                        && connected
+                    {
+                        match drag {
+                            InAppFileDrag::LocalToRemote { items, .. } => {
+                                if right_rect.contains(pos)
+                                    && sess.editor_state.active_right_tab == RightPanelTab::Files
+                                {
+                                    let upload_items =
+                                        items.into_iter().map(|(p, _, d)| (p, d)).collect();
+                                    let _ = sess.handle.sftp_tx.send(SftpCommand::UploadMany {
+                                        items: upload_items,
+                                        remote_parent_dir: sess.sftp_state.current_path.clone(),
+                                    });
+                                }
+                            }
+                            InAppFileDrag::RemoteToLocal { items, .. } => {
+                                if left_rect.contains(pos)
+                                    && sess.left_tab == LeftPanelTab::LocalFiles
+                                {
+                                    sess.local_fs_state.ensure_initialized();
+                                    let dl_items =
+                                        items.into_iter().map(|(r, _, d)| (r, d)).collect();
+                                    let _ = sess.handle.sftp_tx.send(
+                                        SftpCommand::DownloadManyToDir {
+                                            items: dl_items,
+                                            local_parent_dir: sess
+                                                .local_fs_state
+                                                .current_path
+                                                .clone(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             });
 
         if open_settings_req {
@@ -2280,22 +2755,22 @@ impl RctApp {
         let mut trigger_download: Option<ReleaseInfo> = None;
 
         let modal = egui::Modal::new(egui::Id::unique("rct_settings_modal"))
-            .backdrop_color(Color32::from_black_alpha(155))
+            .backdrop_color(theme::palette().modal_backdrop)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_SURFACE)
-                    .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                    .fill(theme::bg_surface())
+                    .stroke(Stroke::new(1.0, theme::border_strong()))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(egui::Margin::same(22)),
             )
             .show(ui.ctx(), |ui| {
-                ui.set_width(420.0);
+                ui.set_width(440.0);
 
                 ui.heading(
                     egui::RichText::new(lang.t("Настройки приложения", "Application Settings"))
                         .size(18.5)
                         .strong()
-                        .color(theme::TEXT_PRIMARY),
+                        .color(theme::text_primary()),
                 );
                 ui.add_space(12.0);
 
@@ -2305,7 +2780,7 @@ impl RctApp {
                     ui.label(
                         egui::RichText::new(lang.t("Язык интерфейса:", "Interface language:"))
                             .size(13.0)
-                            .color(theme::TEXT_PRIMARY),
+                            .color(theme::text_primary()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -2324,7 +2799,36 @@ impl RctApp {
                     });
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(12.0);
+
+                // Visual Theme Picker (Light / Dark preview cards matching mockup)
+                ui.label(
+                    egui::RichText::new(lang.t("Тема оформления", "Appearance"))
+                        .size(13.0)
+                        .strong()
+                        .color(theme::text_primary()),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let card_w = (440.0 - 12.0) * 0.5;
+                    for mode in [crate::settings::AppTheme::Light, crate::settings::AppTheme::Dark] {
+                        let active = self.settings.theme == mode;
+                        let label = match mode {
+                            crate::settings::AppTheme::Light => lang.t("Светлая", "Light"),
+                            crate::settings::AppTheme::Dark => lang.t("Тёмная", "Dark"),
+                        };
+                        if draw_theme_preview_card(ui, mode, label, active, Vec2::new(card_w, 128.0))
+                            && !active
+                        {
+                            self.settings.theme = mode;
+                            theme::apply_theme(ui.ctx(), mode);
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(12.0);
                 ui.separator();
                 ui.add_space(10.0);
 
@@ -2337,7 +2841,7 @@ impl RctApp {
                             "SSH console font size:",
                         ))
                         .size(12.5)
-                        .color(theme::TEXT_PRIMARY),
+                        .color(theme::text_primary()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -2356,7 +2860,7 @@ impl RctApp {
                             ))
                             .monospace()
                             .size(12.5)
-                            .color(theme::TEXT_PRIMARY),
+                            .color(theme::text_primary()),
                         );
                         if ui
                             .add(theme::regular_button_sized("−", Vec2::new(28.0, 26.0)))
@@ -2378,7 +2882,21 @@ impl RctApp {
                             "Blur backdrop while loading",
                         ))
                         .size(12.5)
-                        .color(theme::TEXT_PRIMARY),
+                        .color(theme::text_primary()),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.settings.snow_effect,
+                        egui::RichText::new(lang.t(
+                            "Эффект снега (новогодний)",
+                            "Snowfall effect (New Year)",
+                        ))
+                        .size(12.5)
+                        .color(theme::text_primary()),
                     )
                     .changed()
                 {
@@ -2404,7 +2922,7 @@ impl RctApp {
                         ))
                         .monospace()
                         .size(12.0)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                     );
                 });
                 ui.add_space(6.0);
@@ -2416,7 +2934,7 @@ impl RctApp {
                             "Automatically check for updates on startup",
                         ))
                         .size(12.5)
-                        .color(theme::TEXT_PRIMARY),
+                        .color(theme::text_primary()),
                     )
                     .changed()
                 {
@@ -2449,14 +2967,14 @@ impl RctApp {
                             ui.label(
                                 egui::RichText::new(lang.t("Проверка...", "Checking..."))
                                     .size(12.0)
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                             );
                         }
                         UpdateUiState::UpToDate => {
                             ui.label(
                                 egui::RichText::new(lang.t("Последняя версия", "Up to date"))
                                     .size(12.0)
-                                    .color(theme::ACCENT_EMERALD),
+                                    .color(theme::accent_emerald()),
                             );
                         }
                         UpdateUiState::Available(rel) => {
@@ -2486,14 +3004,14 @@ impl RctApp {
                                     lang.t("Загрузка:", "Downloading:")
                                 ))
                                 .size(12.0)
-                                .color(theme::ACCENT_BLUE_HOVER),
+                                .color(theme::accent_blue_hover()),
                             );
                         }
                         UpdateUiState::Error(e) => {
                             ui.label(
                                 egui::RichText::new(e)
                                     .size(11.0)
-                                    .color(theme::ACCENT_RED),
+                                    .color(theme::accent_red()),
                             );
                         }
                     }
@@ -2507,7 +3025,7 @@ impl RctApp {
                     ui.label(
                         egui::RichText::new(lang.t("Хранилище данных (AES-256-GCM + DPAPI):", "Data directory (AES-256-GCM + DPAPI):"))
                             .size(11.5)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -2580,8 +3098,8 @@ impl RctApp {
             .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -44.0))
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(theme::BG_SURFACE)
-                    .stroke(Stroke::new(1.2, theme::ACCENT_BLUE))
+                    .fill(theme::bg_surface())
+                    .stroke(Stroke::new(1.2, theme::accent_blue()))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(egui::Margin::symmetric(14, 12))
                     .show(ui, |ui| {
@@ -2597,7 +3115,7 @@ impl RctApp {
                                         ))
                                         .strong()
                                         .size(13.5)
-                                        .color(Color32::WHITE),
+                                        .color(theme::palette().text_strong),
                                     );
                                 });
                                 let mode_note = if self.install_mode.is_installed() {
@@ -2614,7 +3132,7 @@ impl RctApp {
                                 ui.label(
                                     egui::RichText::new(mode_note)
                                         .size(11.5)
-                                        .color(theme::TEXT_MUTED),
+                                        .color(theme::text_muted()),
                                 );
                                 ui.add_space(8.0);
                                 ui.horizontal(|ui| {
@@ -2651,7 +3169,7 @@ impl RctApp {
                                     ))
                                     .strong()
                                     .size(13.0)
-                                    .color(Color32::WHITE),
+                                    .color(theme::palette().text_strong),
                                 );
                                 ui.add_space(6.0);
                                 let frac = if *total > 0 {
@@ -2693,11 +3211,11 @@ impl RctApp {
         let mut save_action: Option<bool> = None; // Some(connect_after_save)
 
         let modal = egui::Modal::new(egui::Id::unique("profile_form_modal"))
-            .backdrop_color(Color32::from_black_alpha(150))
+            .backdrop_color(theme::palette().modal_backdrop)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_SURFACE)
-                    .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                    .fill(theme::bg_surface())
+                    .stroke(Stroke::new(1.0, theme::border_strong()))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(egui::Margin::same(22)),
             )
@@ -2717,7 +3235,7 @@ impl RctApp {
                         "Данные сохраняются локально; пароль шифруется AES-256-GCM + Windows DPAPI.",
                     )
                     .size(11.5)
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
                 );
                 ui.add_space(12.0);
 
@@ -2813,7 +3331,7 @@ impl RctApp {
 
                 if let Some(ref err) = form.error {
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new(err).color(theme::ACCENT_RED).size(12.0));
+                    ui.label(egui::RichText::new(err).color(theme::accent_red()).size(12.0));
                 }
 
                 ui.add_space(16.0);
@@ -3018,13 +3536,62 @@ impl eframe::App for RctApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ui_start = Instant::now();
         let ctx = ui.ctx().clone();
+
+        if !self.bench_fps && !self.hwnd_attached {
+            let hwnd = crate::tray::current_foreground_or_rct_hwnd();
+            if hwnd != 0 {
+                self.tray.attach_main_hwnd(hwnd);
+                self.hwnd_attached = true;
+            }
+        }
+
+        // Poll native Windows system tray menu actions
+        for cmd in self.tray.poll_commands() {
+            match cmd {
+                crate::tray::TrayCommand::ShowWindow => {
+                    self.hidden_in_tray = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                crate::tray::TrayCommand::ExitApp => {
+                    self.allow_real_exit = true;
+                    self.hidden_in_tray = false;
+                    self.tray.shutdown();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+            }
+        }
+
+        // Intercept Alt+F4 / OS close: ALWAYS minimize to tray unless Exit clicked in tray menu
+        if !self.bench_fps && ctx.input(|i| i.viewport().close_requested()) {
+            if self.allow_real_exit || self.tray.exit_requested() {
+                self.tray.shutdown();
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hide_to_tray(&ctx);
+            }
+        }
+
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let paused_hidden = self.hidden_in_tray || is_minimized;
+
+        theme::enforce_theme(&ctx, self.settings.theme);
+        self.snow.begin_frame();
         Self::handle_frameless_resize(&ctx);
 
         for sess in &mut self.sessions {
             sess.poll_events(&ctx, &mut self.temp_cache);
         }
         self.poll_update_events(&ctx);
+
+        // If hidden in tray, skip painting heavy effects / animations for near-zero CPU/GPU load
+        if paused_hidden {
+            return;
+        }
 
         // Global Ctrl+K shortcut -> jump to Profiles and focus search
         let any_modal = self.profile_form.is_some()
@@ -3037,20 +3604,29 @@ impl eframe::App for RctApp {
             self.focus_profile_search = true;
         }
 
+        // Detect view changes for smooth 180ms transition animation
+        if self.active_view != self.last_active_view {
+            self.last_active_view = self.active_view;
+            self.view_anim_at = Instant::now();
+        }
+
         self.show_top_bar(ui);
         self.show_bottom_status_bar(ui);
 
+        let content_rect = ui.available_rect_before_wrap();
         match self.active_view {
             ActiveView::Profiles => self.show_profiles_view(ui),
             ActiveView::Mcp => self.show_mcp_view(ui),
             ActiveView::Session(tab_id) => self.show_session_view(ui, tab_id),
         }
+        paint_transition_veil(&ctx, content_rect, self.view_anim_at, 0.18);
 
         self.show_profile_form_modal(ui);
         self.show_delete_profile_modal(ui);
         self.show_settings_modal_ui(ui);
         mcp_ui::show_mcp_approval_modal(ui, &self.mcp_state, self.settings.language);
         self.show_update_toast(&ctx);
+        self.snow.paint(&ctx, self.settings.snow_effect, paused_hidden);
 
         // Crisp 1px outer frame border around the frameless window when not maximized
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -3062,9 +3638,65 @@ impl eframe::App for RctApp {
             border_painter.rect_stroke(
                 ctx.content_rect(),
                 CornerRadius::ZERO,
-                Stroke::new(1.0, theme::BORDER_STRONG),
+                Stroke::new(1.0, theme::border_strong()),
                 egui::StrokeKind::Inside,
             );
+        }
+
+        // Built-in FPS & CPU frame benchmark (--bench-fps)
+        if self.bench_fps {
+            let cpu_ms = ui_start.elapsed().as_secs_f64() * 1000.0;
+            let now = Instant::now();
+            self.bench_frames_total += 1;
+
+            // Warm up 15 frames, then measure 180 frames with snow + animated view switches
+            const WARMUP: usize = 15;
+            const MEASURE: usize = 180;
+            if self.bench_frames_total == WARMUP {
+                self.bench_started_at = Some(now);
+                self.bench_last_frame = Some(now);
+            } else if self.bench_frames_total > WARMUP {
+                if let Some(prev) = self.bench_last_frame {
+                    self.bench_frame_ms
+                        .push(now.duration_since(prev).as_secs_f64() * 1000.0);
+                    self.bench_cpu_ms.push(cpu_ms);
+                }
+                self.bench_last_frame = Some(now);
+                let m = self.bench_frame_ms.len();
+                if m == 45 || m == 135 {
+                    self.active_view = ActiveView::Mcp;
+                } else if m == 90 {
+                    self.active_view = ActiveView::Profiles;
+                }
+                if m >= MEASURE {
+                    let elapsed_s = self
+                        .bench_started_at
+                        .map(|s| now.duration_since(s).as_secs_f64())
+                        .unwrap_or(1.0)
+                        .max(0.001);
+                    let avg_fps = (m as f64) / elapsed_s;
+                    let avg_frame_ms =
+                        self.bench_frame_ms.iter().sum::<f64>() / (m as f64).max(1.0);
+                    let avg_cpu_ms = self.bench_cpu_ms.iter().sum::<f64>() / (m as f64).max(1.0);
+                    let mut sf = self.bench_frame_ms.clone();
+                    sf.sort_by(|a, b| a.total_cmp(b));
+                    let p95_frame_ms = sf[((m as f64 * 0.95) as usize).min(m - 1)];
+                    let mut sc = self.bench_cpu_ms.clone();
+                    sc.sort_by(|a, b| a.total_cmp(b));
+                    let p95_cpu_ms = sc[((m as f64 * 0.95) as usize).min(m - 1)];
+                    let report = format!(
+                        "frames={m}\nelapsed_s={elapsed_s:.3}\navg_fps={avg_fps:.2}\navg_frame_ms={avg_frame_ms:.2}\np95_frame_ms={p95_frame_ms:.2}\navg_cpu_ui_ms={avg_cpu_ms:.3}\np95_cpu_ui_ms={p95_cpu_ms:.3}\n"
+                    );
+                    if let Some(ref out_path) = self.bench_out {
+                        let _ = std::fs::write(out_path, &report);
+                    }
+                    eprintln!("{report}");
+                    self.allow_real_exit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+            }
+            ctx.request_repaint();
         }
     }
 }
@@ -3141,6 +3773,216 @@ impl RctApp {
             }
         }
     }
+}
+
+fn draw_theme_preview_card(
+    ui: &mut egui::Ui,
+    mode: crate::settings::AppTheme,
+    label: &str,
+    active: bool,
+    size: Vec2,
+) -> bool {
+    let p = theme::palette();
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let painter = ui.painter_at(rect);
+
+    let card_bg = if active {
+        if theme::is_light() {
+            Color32::from_rgb(239, 246, 255)
+        } else {
+            Color32::from_rgb(20, 32, 52)
+        }
+    } else if resp.hovered() {
+        p.bg_surface_hover
+    } else {
+        p.bg_surface_alt
+    };
+    let card_stroke = if active {
+        Stroke::new(1.8, theme::accent_blue_hover())
+    } else if resp.hovered() {
+        Stroke::new(1.2, p.border_strong)
+    } else {
+        Stroke::new(1.0, p.border_subtle)
+    };
+
+    painter.rect_filled(rect, CornerRadius::same(10), card_bg);
+    painter.rect_stroke(rect, CornerRadius::same(10), card_stroke, egui::StrokeKind::Inside);
+
+    // Miniature window preview illustration
+    let is_card_light = mode == crate::settings::AppTheme::Light;
+    let win_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x + 14.0, rect.min.y + 12.0),
+        Pos2::new(rect.max.x - 14.0, rect.max.y - 34.0),
+    );
+    let win_bg = if is_card_light {
+        Color32::from_rgb(241, 245, 249)
+    } else {
+        Color32::from_rgb(13, 18, 27)
+    };
+    let win_border = if is_card_light {
+        Color32::from_rgb(203, 213, 225)
+    } else {
+        Color32::from_rgb(47, 62, 84)
+    };
+    let tb_bg = if is_card_light {
+        Color32::from_rgb(226, 232, 240)
+    } else {
+        Color32::from_rgb(20, 27, 39)
+    };
+    let left_bg = if is_card_light {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(7, 10, 15)
+    };
+    let right_bg = if is_card_light {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(17, 23, 34)
+    };
+    let line_col = if is_card_light {
+        Color32::from_rgb(203, 213, 225)
+    } else {
+        Color32::from_rgb(51, 65, 85)
+    };
+    let prompt_col = if is_card_light {
+        Color32::from_rgb(71, 85, 105)
+    } else {
+        Color32::from_rgb(148, 163, 184)
+    };
+    let folder_col = if is_card_light {
+        Color32::from_rgb(59, 130, 246)
+    } else {
+        Color32::from_rgb(96, 165, 250)
+    };
+
+    painter.rect_filled(win_rect, CornerRadius::same(6), win_bg);
+    painter.rect_filled(
+        Rect::from_min_max(win_rect.min, Pos2::new(win_rect.max.x, win_rect.min.y + 13.0)),
+        CornerRadius {
+            nw: 6,
+            ne: 6,
+            sw: 0,
+            se: 0,
+        },
+        tb_bg,
+    );
+    // Traffic light dots
+    for (i, c) in [
+        Color32::from_rgb(239, 68, 68),
+        Color32::from_rgb(245, 158, 11),
+        Color32::from_rgb(34, 197, 94),
+    ]
+    .iter()
+    .enumerate()
+    {
+        painter.circle_filled(
+            Pos2::new(win_rect.min.x + 8.0 + (i as f32) * 7.5, win_rect.min.y + 6.5),
+            2.1,
+            *c,
+        );
+    }
+
+    let body_top = win_rect.min.y + 16.0;
+    let body_bot = win_rect.max.y - 4.0;
+    let mid_x = win_rect.center().x;
+    let left_pane = Rect::from_min_max(
+        Pos2::new(win_rect.min.x + 4.0, body_top),
+        Pos2::new(mid_x - 2.0, body_bot),
+    );
+    let right_pane = Rect::from_min_max(
+        Pos2::new(mid_x + 2.0, body_top),
+        Pos2::new(win_rect.max.x - 4.0, body_bot),
+    );
+
+    painter.rect_filled(left_pane, CornerRadius::same(3), left_bg);
+    painter.rect_filled(right_pane, CornerRadius::same(3), right_bg);
+
+    // Console prompt glyph ">_"
+    painter.text(
+        Pos2::new(left_pane.min.x + 5.0, left_pane.min.y + 10.0),
+        Align2::LEFT_CENTER,
+        ">_",
+        FontId::monospace(8.5),
+        prompt_col,
+    );
+    for row in 0..3 {
+        let ly = left_pane.min.y + 22.0 + (row as f32) * 8.0;
+        if ly < left_pane.max.y - 4.0 {
+            let lw = (left_pane.width() - 14.0) * if row == 2 { 0.55 } else { 0.85 };
+            painter.line_segment(
+                [Pos2::new(left_pane.min.x + 5.0, ly), Pos2::new(left_pane.min.x + 5.0 + lw, ly)],
+                Stroke::new(2.0, line_col),
+            );
+        }
+    }
+
+    // SFTP folder rows
+    for row in 0..5 {
+        let ry = right_pane.min.y + 8.0 + (row as f32) * 9.5;
+        if ry < right_pane.max.y - 4.0 {
+            let icon_r = Rect::from_min_size(
+                Pos2::new(right_pane.min.x + 5.0, ry - 2.5),
+                Vec2::new(6.0, 4.8),
+            );
+            painter.rect_filled(icon_r, CornerRadius::same(1), if row < 3 { folder_col } else { line_col });
+            let lw = (right_pane.width() - 22.0) * if row % 2 == 0 { 0.82 } else { 0.62 };
+            painter.line_segment(
+                [Pos2::new(right_pane.min.x + 14.0, ry), Pos2::new(right_pane.min.x + 14.0 + lw, ry)],
+                Stroke::new(2.2, line_col),
+            );
+        }
+    }
+
+    painter.rect_stroke(win_rect, CornerRadius::same(6), Stroke::new(1.0, win_border), egui::StrokeKind::Inside);
+
+    // Active blue checkmark badge in top-right corner
+    if active {
+        let badge_c = Pos2::new(rect.max.x - 14.0, rect.min.y + 14.0);
+        painter.circle_filled(badge_c, 8.5, theme::accent_blue());
+        painter.circle_stroke(badge_c, 8.5, Stroke::new(1.2, card_bg));
+        painter.line_segment(
+            [Pos2::new(badge_c.x - 3.3, badge_c.y + 0.1), Pos2::new(badge_c.x - 0.9, badge_c.y + 2.6)],
+            Stroke::new(1.6, Color32::WHITE),
+        );
+        painter.line_segment(
+            [Pos2::new(badge_c.x - 0.9, badge_c.y + 2.6), Pos2::new(badge_c.x + 3.6, badge_c.y - 2.4)],
+            Stroke::new(1.6, Color32::WHITE),
+        );
+    }
+
+    // Icon (sun or crescent moon) + label underneath
+    let label_y = rect.max.y - 17.0;
+    let text_col = if active { p.text_strong } else { p.text_muted };
+    let icon_col = if active {
+        theme::accent_blue_hover()
+    } else {
+        p.text_muted
+    };
+    let label_font = FontId::proportional(12.5);
+    let text_w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), label_font.clone(), text_col).size().x);
+    let total_w = 14.0 + 6.0 + text_w;
+    let start_x = rect.center().x - total_w * 0.5;
+    let icon_c = Pos2::new(start_x + 6.0, label_y);
+    if is_card_light {
+        painter.circle_stroke(icon_c, 3.6, Stroke::new(1.2, icon_col));
+        for i in 0..8 {
+            let a = (i as f32) * (std::f32::consts::TAU / 8.0);
+            let dir = Vec2::new(a.cos(), a.sin());
+            painter.line_segment([icon_c + dir * 5.0, icon_c + dir * 6.5], Stroke::new(1.1, icon_col));
+        }
+    } else {
+        painter.circle_filled(icon_c, 5.0, icon_col);
+        painter.circle_filled(Pos2::new(icon_c.x + 2.4, icon_c.y - 1.8), 4.2, card_bg);
+    }
+    painter.text(
+        Pos2::new(start_x + 19.0, label_y),
+        Align2::LEFT_CENTER,
+        label,
+        label_font,
+        text_col,
+    );
+
+    resp.clicked()
 }
 
 impl Drop for RctApp {

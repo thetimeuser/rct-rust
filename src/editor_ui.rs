@@ -178,6 +178,7 @@ struct GalleyCacheKey {
     wrap_bits: u32,
     font_bits: u32,
     lang: SyntaxLang,
+    theme_light: bool,
 }
 
 pub struct EditorBuffer {
@@ -422,8 +423,8 @@ pub fn show_right_panel_tabs(
     let mut close_media_req: Option<usize> = None;
 
     egui::Frame::new()
-        .fill(theme::BG_TITLEBAR)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_titlebar())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .corner_radius(CornerRadius {
             nw: 10,
             ne: 10,
@@ -459,9 +460,9 @@ pub fn show_right_panel_tabs(
                             frect,
                             CornerRadius::same(7),
                             if files_active {
-                                theme::BG_SURFACE_ALT
+                                theme::bg_surface_alt()
                             } else if fresp.hovered() {
-                                Color32::from_rgb(22, 30, 42)
+                                theme::palette().bg_tab_active
                             } else {
                                 Color32::TRANSPARENT
                             },
@@ -472,9 +473,9 @@ pub fn show_right_panel_tabs(
                             Stroke::new(
                                 1.0,
                                 if files_active {
-                                    theme::ACCENT_BLUE
+                                    theme::accent_blue()
                                 } else {
-                                    theme::BORDER_SUBTLE
+                                    theme::border_subtle()
                                 },
                             ),
                             egui::StrokeKind::Inside,
@@ -485,9 +486,9 @@ pub fn show_right_panel_tabs(
                             files_label,
                             font.clone(),
                             if files_active {
-                                Color32::WHITE
+                                theme::palette().text_strong
                             } else {
-                                theme::TEXT_MUTED
+                                theme::text_muted()
                             },
                         );
                         if fresp.clicked() {
@@ -528,9 +529,9 @@ pub fn show_right_panel_tabs(
                                 trect,
                                 CornerRadius::same(7),
                                 if is_active {
-                                    theme::BG_SURFACE_ALT
+                                    theme::bg_surface_alt()
                                 } else if tresp.hovered() {
-                                    Color32::from_rgb(22, 30, 42)
+                                    theme::palette().bg_tab_active
                                 } else {
                                     Color32::TRANSPARENT
                                 },
@@ -541,9 +542,9 @@ pub fn show_right_panel_tabs(
                                 Stroke::new(
                                     1.0,
                                     if is_active {
-                                        theme::ACCENT_BLUE
+                                        theme::accent_blue()
                                     } else {
-                                        theme::BORDER_SUBTLE
+                                        theme::border_subtle()
                                     },
                                 ),
                                 egui::StrokeKind::Inside,
@@ -559,13 +560,13 @@ pub fn show_right_panel_tabs(
                                 label,
                                 font.clone(),
                                 if is_active {
-                                    Color32::WHITE
+                                    theme::palette().text_strong
                                 } else if tab.is_dirty() {
-                                    theme::ACCENT_AMBER
+                                    theme::accent_amber()
                                 } else if tab.loading {
-                                    theme::ACCENT_BLUE_HOVER
+                                    theme::accent_blue_hover()
                                 } else {
-                                    theme::TEXT_MUTED
+                                    theme::text_muted()
                                 },
                             );
 
@@ -578,9 +579,9 @@ pub fn show_right_panel_tabs(
                             }
                             let xc = xrect.center();
                             let xcol = if xresp.hovered() {
-                                Color32::from_rgb(254, 202, 202)
+                                theme::palette().text_danger
                             } else {
-                                theme::TEXT_MUTED
+                                theme::text_muted()
                             };
                             tp.line_segment(
                                 [
@@ -608,9 +609,9 @@ pub fn show_right_panel_tabs(
                         for (midx, mtab) in media_state.tabs.iter().enumerate() {
                             let is_active = state.active_right_tab == RightPanelTab::Media(midx);
                             let dot = match mtab.kind {
-                                crate::media_meta::MediaKind::Audio => theme::ACCENT_PURPLE,
+                                crate::media_meta::MediaKind::Audio => theme::accent_purple(),
                                 crate::media_meta::MediaKind::Video => Color32::from_rgb(56, 189, 248),
-                                crate::media_meta::MediaKind::Image => theme::ACCENT_EMERALD,
+                                crate::media_meta::MediaKind::Image => theme::accent_emerald(),
                             };
                             let suffix = if mtab.loading { " ..." } else { "" };
                             let label = format!("{}{suffix}", mtab.name);
@@ -636,9 +637,9 @@ pub fn show_right_panel_tabs(
                                 trect,
                                 CornerRadius::same(7),
                                 if is_active {
-                                    theme::BG_SURFACE_ALT
+                                    theme::bg_surface_alt()
                                 } else if tresp.hovered() {
-                                    Color32::from_rgb(22, 30, 42)
+                                    theme::palette().bg_tab_active
                                 } else {
                                     Color32::TRANSPARENT
                                 },
@@ -651,7 +652,7 @@ pub fn show_right_panel_tabs(
                                     if is_active {
                                         Color32::from_rgb(99, 102, 241)
                                     } else {
-                                        theme::BORDER_SUBTLE
+                                        theme::border_subtle()
                                     },
                                 ),
                                 egui::StrokeKind::Inside,
@@ -673,7 +674,7 @@ pub fn show_right_panel_tabs(
                                 if is_active {
                                     Color32::WHITE
                                 } else {
-                                    theme::TEXT_MUTED
+                                    theme::text_muted()
                                 },
                             );
                             if xresp.hovered() {
@@ -685,9 +686,9 @@ pub fn show_right_panel_tabs(
                             }
                             let xc = xrect.center();
                             let xcol = if xresp.hovered() {
-                                Color32::from_rgb(254, 202, 202)
+                                theme::palette().text_danger
                             } else {
-                                theme::TEXT_MUTED
+                                theme::text_muted()
                             };
                             tp.line_segment(
                                 [
@@ -760,8 +761,8 @@ pub fn show_editor_pane(
     let mut reload_clicked = false;
     let mut toggle_eol = false;
     egui::Frame::new()
-        .fill(theme::BG_SURFACE)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_surface())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .inner_margin(egui::Margin::symmetric(10, 7))
         .show(ui, |ui| {
             let inner_w = (pane_w - 22.0).max(180.0);
@@ -832,12 +833,12 @@ pub fn show_editor_pane(
                             toggle_eol = true;
                         }
                         egui::Frame::new()
-                            .fill(theme::BG_SURFACE_ALT)
-                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                            .fill(theme::bg_surface_alt())
+                            .stroke(Stroke::new(1.0, theme::border_subtle()))
                             .corner_radius(CornerRadius::same(5))
                             .inner_margin(egui::Margin::symmetric(7, 4))
                             .show(ui, |ui| {
-                                ui.label(egui::RichText::new(lang_name).size(11.0).color(theme::ACCENT_BLUE_HOVER));
+                                ui.label(egui::RichText::new(lang_name).size(11.0).color(theme::accent_blue_hover()));
                             });
                     });
                 });
@@ -872,12 +873,12 @@ pub fn show_editor_pane(
                         state.show_find = !state.show_find;
                     }
                     egui::Frame::new()
-                        .fill(theme::BG_SURFACE_ALT)
-                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                        .fill(theme::bg_surface_alt())
+                        .stroke(Stroke::new(1.0, theme::border_subtle()))
                         .corner_radius(CornerRadius::same(5))
                         .inner_margin(egui::Margin::symmetric(7, 4))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new(lang_name).size(11.0).color(theme::ACCENT_BLUE_HOVER));
+                            ui.label(egui::RichText::new(lang_name).size(11.0).color(theme::accent_blue_hover()));
                         });
                     if ui.add(theme::regular_button_sized(eol, Vec2::new(46.0, 26.0))).clicked() {
                         toggle_eol = true;
@@ -916,8 +917,8 @@ pub fn show_editor_pane(
     // ─── Optional Find & Replace Strip ────────────────────────────────────────
     if state.show_find {
         egui::Frame::new()
-            .fill(theme::BG_SURFACE_ALT)
-            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+            .fill(theme::bg_surface_alt())
+            .stroke(Stroke::new(1.0, theme::border_subtle()))
             .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 let inner_w = (pane_w - 22.0).max(180.0);
@@ -949,7 +950,7 @@ pub fn show_editor_pane(
                         egui::RichText::new(format!("({matches})"))
                             .monospace()
                             .size(11.5)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                     if ui
                         .add_enabled(
@@ -990,8 +991,8 @@ pub fn show_editor_pane(
     let font_id = FontId::monospace(font_size);
 
     let body_resp = egui::Frame::new()
-        .fill(theme::BG_TERMINAL)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_terminal())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .inner_margin(egui::Margin::ZERO)
         .show(ui, |ui| {
             let body_w = (pane_w - 2.0).max(200.0);
@@ -1021,20 +1022,20 @@ pub fn show_editor_pane(
                         let (grect, _) =
                             ui.allocate_exact_size(Vec2::new(gutter_w, gutter_h), Sense::hover());
                         let gp = ui.painter_at(grect);
-                        gp.rect_filled(grect, 0.0, Color32::from_rgb(11, 15, 22));
+                        gp.rect_filled(grect, 0.0, theme::palette().bg_row_alt);
                         gp.line_segment(
                             [
                                 egui::pos2(grect.max.x - 0.5, grect.min.y),
                                 egui::pos2(grect.max.x - 0.5, grect.max.y),
                             ],
-                            Stroke::new(1.0, theme::BORDER_SUBTLE),
+                            Stroke::new(1.0, theme::border_subtle()),
                         );
                         gp.text(
                             egui::pos2(grect.max.x - 8.0, grect.min.y + 6.0),
                             Align2::RIGHT_TOP,
                             nums,
                             font_id.clone(),
-                            Color32::from_rgb(92, 108, 130),
+                            theme::text_muted(),
                         );
 
                         let tab = &mut state.tabs[active_idx];
@@ -1054,6 +1055,7 @@ pub fn show_editor_pane(
                                     wrap_bits: wrap_width.to_bits(),
                                     font_bits: font_size.to_bits(),
                                     lang,
+                                    theme_light: theme::is_light(),
                                 };
                                 if cache_key == Some(key)
                                     && let Some(ref g) = cached_galley
@@ -1121,8 +1123,8 @@ pub fn show_editor_pane(
 
     // ─── Bottom Status Bar ────────────────────────────────────────────────────
     egui::Frame::new()
-        .fill(theme::BG_TITLEBAR)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_titlebar())
+        .stroke(Stroke::new(1.0, theme::border_subtle()))
         .corner_radius(CornerRadius {
             nw: 0,
             ne: 0,
@@ -1140,25 +1142,25 @@ pub fn show_editor_pane(
                     egui::RichText::new(&tab.remote_path)
                         .monospace()
                         .size(11.0)
-                        .color(theme::TEXT_MUTED),
+                        .color(theme::text_muted()),
                 );
                 if let Some(ref err) = state.last_error {
                     ui.label(
                         egui::RichText::new(format!("• {err}"))
                             .size(11.0)
-                            .color(theme::ACCENT_RED),
+                            .color(theme::accent_red()),
                     );
                 } else if let Some(ref msg) = tab.status_msg {
                     ui.label(
                         egui::RichText::new(format!("• {msg}"))
                             .size(11.0)
-                            .color(theme::ACCENT_EMERALD),
+                            .color(theme::accent_emerald()),
                     );
                 } else if tab.lossy_utf8 {
                     ui.label(
                         egui::RichText::new("• Бинарные байты заменены")
                             .size(11.0)
-                            .color(theme::ACCENT_AMBER),
+                            .color(theme::accent_amber()),
                     );
                 }
 
@@ -1176,9 +1178,9 @@ pub fn show_editor_pane(
                         egui::RichText::new(format!("{status}  •  {lines} стр.  •  {bytes} Б  •  UTF-8"))
                             .size(11.0)
                             .color(if tab.is_dirty() {
-                                theme::ACCENT_AMBER
+                                theme::accent_amber()
                             } else {
-                                theme::TEXT_MUTED
+                                theme::text_muted()
                             }),
                     );
                 });
@@ -1225,13 +1227,29 @@ pub fn show_editor_pane(
 
 // ─── Lightweight Pure-Rust Syntax Highlighter ─────────────────────────────────
 
-const COL_PLAIN: Color32 = Color32::from_rgb(226, 232, 240);
-const COL_COMMENT: Color32 = Color32::from_rgb(100, 116, 139);
-const COL_STRING: Color32 = Color32::from_rgb(134, 239, 172);
-const COL_KEYWORD: Color32 = Color32::from_rgb(192, 132, 252);
-const COL_NUMBER: Color32 = Color32::from_rgb(251, 191, 36);
-const COL_TYPE_OR_KEY: Color32 = Color32::from_rgb(125, 211, 252);
-const COL_PUNCT: Color32 = Color32::from_rgb(148, 163, 184);
+fn syntax_palette() -> (Color32, Color32, Color32, Color32, Color32, Color32, Color32) {
+    if theme::is_light() {
+        (
+            Color32::from_rgb(15, 23, 42),   // plain
+            Color32::from_rgb(100, 116, 139),// comment
+            Color32::from_rgb(21, 128, 61),  // string
+            Color32::from_rgb(124, 58, 237), // keyword
+            Color32::from_rgb(180, 83, 9),   // number
+            Color32::from_rgb(3, 105, 161),  // type or key
+            Color32::from_rgb(71, 85, 105),  // punct
+        )
+    } else {
+        (
+            Color32::from_rgb(226, 232, 240), // plain
+            Color32::from_rgb(100, 116, 139), // comment
+            Color32::from_rgb(134, 239, 172), // string
+            Color32::from_rgb(192, 132, 252), // keyword
+            Color32::from_rgb(251, 191, 36),  // number
+            Color32::from_rgb(125, 211, 252), // type or key
+            Color32::from_rgb(148, 163, 184), // punct
+        )
+    }
+}
 
 pub fn highlight_to_layout_job(
     text: &str,
@@ -1239,6 +1257,16 @@ pub fn highlight_to_layout_job(
     font_size: f32,
     wrap_width: f32,
 ) -> LayoutJob {
+    let (
+        col_plain,
+        col_comment,
+        col_string,
+        col_keyword,
+        col_number,
+        col_type_or_key,
+        col_punct,
+    ) = syntax_palette();
+    let _ = (col_plain, col_comment, col_string, col_keyword, col_number, col_type_or_key, col_punct);
     let font_id = FontId::monospace(font_size);
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap_width;
@@ -1258,7 +1286,7 @@ pub fn highlight_to_layout_job(
     };
 
     if lang == SyntaxLang::Plain {
-        push(&mut job, text, COL_PLAIN);
+        push(&mut job, text, col_plain);
         return job;
     }
 
@@ -1278,7 +1306,7 @@ pub fn highlight_to_layout_job(
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
-            push(&mut job, &text[start..i], COL_COMMENT);
+            push(&mut job, &text[start..i], col_comment);
             continue;
         }
         if matches!(
@@ -1292,7 +1320,7 @@ pub fn highlight_to_layout_job(
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
-            push(&mut job, &text[start..i], COL_COMMENT);
+            push(&mut job, &text[start..i], col_comment);
             continue;
         }
         if lang == SyntaxLang::Sql && b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
@@ -1300,7 +1328,7 @@ pub fn highlight_to_layout_job(
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
-            push(&mut job, &text[start..i], COL_COMMENT);
+            push(&mut job, &text[start..i], col_comment);
             continue;
         }
         if lang == SyntaxLang::Markdown && b == b'#' && (i == 0 || bytes[i - 1] == b'\n') {
@@ -1308,7 +1336,7 @@ pub fn highlight_to_layout_job(
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
-            push(&mut job, &text[start..i], COL_TYPE_OR_KEY);
+            push(&mut job, &text[start..i], col_type_or_key);
             continue;
         }
 
@@ -1331,14 +1359,14 @@ pub fn highlight_to_layout_job(
                 i += 1;
             }
             let slice = &text[start..i];
-            let mut color = COL_STRING;
+            let mut color = col_string;
             if lang == SyntaxLang::Json {
                 let mut k = i;
                 while k < len && (bytes[k] == b' ' || bytes[k] == b'\t') {
                     k += 1;
                 }
                 if k < len && bytes[k] == b':' {
-                    color = COL_TYPE_OR_KEY;
+                    color = col_type_or_key;
                 }
             }
             push(&mut job, slice, color);
@@ -1354,7 +1382,7 @@ pub fn highlight_to_layout_job(
             {
                 i += 1;
             }
-            push(&mut job, &text[start..i], COL_NUMBER);
+            push(&mut job, &text[start..i], col_number);
             continue;
         }
 
@@ -1373,11 +1401,11 @@ pub fn highlight_to_layout_job(
                 || (matches!(lang, SyntaxLang::Rust)
                     && word.starts_with(|c: char| c.is_ascii_uppercase()));
             let color = if is_keyword(lang, word) {
-                COL_KEYWORD
+                col_keyword
             } else if is_key_or_type {
-                COL_TYPE_OR_KEY
+                col_type_or_key
             } else {
-                COL_PLAIN
+                col_plain
             };
             push(&mut job, word, color);
             continue;
@@ -1389,9 +1417,9 @@ pub fn highlight_to_layout_job(
             b,
             b'{' | b'}' | b'[' | b']' | b'(' | b')' | b':' | b';' | b',' | b'=' | b'<' | b'>'
         ) {
-            COL_PUNCT
+            col_punct
         } else {
-            COL_PLAIN
+            col_plain
         };
         push(&mut job, &text[i..next], col);
         i = next;
