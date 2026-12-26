@@ -27,7 +27,30 @@ fn is_process_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return Path::new(&format!("/proc/{pid}")).exists();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let rc = unsafe { kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        // EPERM (1) means the process exists but belongs to another user.
+        std::io::Error::last_os_error().raw_os_error() == Some(1)
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 fn is_process_alive(_pid: u32) -> bool {
     false
 }
@@ -97,15 +120,20 @@ impl TempCache {
 
     pub fn lookup_or_prepare(
         &self,
+        profile_id: Uuid,
+        remote_path: &str,
         file_name: &str,
         size: u64,
         mtime: Option<u32>,
         permissions: &str,
     ) -> CacheLookup {
         let _ = std::fs::create_dir_all(&self.session_dir);
-        let clean = sanitize_win_filename(file_name);
+        let key = format!("{profile_id}:{remote_path}");
+        let mut h = crate::updater::Sha256Hasher::new();
+        h.update(key.as_bytes());
+        let short_hash = &h.finish_hex()[..10];
+        let clean = format!("{short_hash}_{}", sanitize_win_filename(file_name));
         let local_path = self.session_dir.join(&clean);
-        let key = file_name.to_lowercase();
 
         if let Some(cached) = self.entries.get(&key) {
             if cached.local_path.is_file()
@@ -126,15 +154,18 @@ impl TempCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_cached(
         &mut self,
+        profile_id: Uuid,
+        remote_path: &str,
         file_name: &str,
         size: u64,
         mtime: Option<u32>,
         permissions: &str,
         local_path: PathBuf,
     ) {
-        let key = file_name.to_lowercase();
+        let key = format!("{profile_id}:{remote_path}");
         self.entries.insert(
             key,
             CachedPreviewMeta {
@@ -145,6 +176,10 @@ impl TempCache {
                 local_path,
             },
         );
+    }
+
+    pub fn cleanup_now(&self) {
+        let _ = std::fs::remove_dir_all(&self.session_dir);
     }
 }
 
@@ -189,36 +224,43 @@ mod tests {
         let session_path;
         {
             let mut cache = TempCache::new();
-            let p = match cache.lookup_or_prepare("track.mp3", 5, Some(1000), "-rw-r--r--") {
+            let pid_a = Uuid::new_v4();
+            let pid_b = Uuid::new_v4();
+            let p = match cache.lookup_or_prepare(pid_a, "/music/track.mp3", "track.mp3", 5, Some(1000), "-rw-r--r--") {
                 CacheLookup::Miss(path) => path,
                 other => panic!("expected Miss, got {other:?}"),
             };
             std::fs::write(&p, b"audio").unwrap();
             session_path = p.parent().unwrap().to_path_buf();
 
-            cache.record_cached("track.mp3", 5, Some(1000), "-rw-r--r--", p.clone());
+            cache.record_cached(pid_a, "/music/track.mp3", "track.mp3", 5, Some(1000), "-rw-r--r--", p.clone());
 
-            // Same name + metadata -> Hit
+            // Same name + metadata on same profile/path -> Hit
             assert_eq!(
-                cache.lookup_or_prepare("track.mp3", 5, Some(1000), "-rw-r--r--"),
+                cache.lookup_or_prepare(pid_a, "/music/track.mp3", "track.mp3", 5, Some(1000), "-rw-r--r--"),
                 CacheLookup::Hit(p.clone())
             );
+            // Same filename on different server -> Miss with distinct local path
+            let p_other = match cache.lookup_or_prepare(pid_b, "/music/track.mp3", "track.mp3", 5, Some(1000), "-rw-r--r--") {
+                CacheLookup::Miss(path) => path,
+                other => panic!("expected Miss for different profile, got {other:?}"),
+            };
+            assert_ne!(p_other, p);
             // Changed size -> Stale
             assert_eq!(
-                cache.lookup_or_prepare("track.mp3", 6, Some(1000), "-rw-r--r--"),
+                cache.lookup_or_prepare(pid_a, "/music/track.mp3", "track.mp3", 6, Some(1000), "-rw-r--r--"),
                 CacheLookup::Stale(p.clone())
             );
             // Changed mtime -> Stale
             assert_eq!(
-                cache.lookup_or_prepare("track.mp3", 5, Some(1001), "-rw-r--r--"),
+                cache.lookup_or_prepare(pid_a, "/music/track.mp3", "track.mp3", 5, Some(1001), "-rw-r--r--"),
                 CacheLookup::Stale(p.clone())
             );
             // Changed permissions -> Stale
             assert_eq!(
-                cache.lookup_or_prepare("track.mp3", 5, Some(1000), "-rwxr--r--"),
+                cache.lookup_or_prepare(pid_a, "/music/track.mp3", "track.mp3", 5, Some(1000), "-rwxr--r--"),
                 CacheLookup::Stale(p.clone())
             );
-            // File must still exist while TempCache is alive
             assert!(p.exists());
         }
         assert!(!session_path.exists(), "Drop must delete session cache dir");

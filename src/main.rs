@@ -6,6 +6,7 @@ mod brand_icon;
 mod crypto;
 mod editor_ui;
 mod i18n;
+mod known_hosts;
 mod loader_ui;
 mod local_fs_ui;
 mod media_engine;
@@ -41,6 +42,9 @@ fn main() -> eframe::Result<()> {
     }
 
     let bench_fps = args.iter().any(|a| a == "--bench-fps");
+    if !bench_fps && !tray::acquire_single_instance_or_wake() {
+        return Ok(());
+    }
     let bench_out = args
         .iter()
         .position(|a| a == "--bench-out")

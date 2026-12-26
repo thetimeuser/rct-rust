@@ -1,7 +1,18 @@
-use eframe::egui::{self, Color32, Mesh, Pos2, Rect, Stroke, Vec2};
-use std::collections::HashMap;
+use eframe::egui::{
+    self, Color32, ColorImage, Mesh, Pos2, Rect, TextureHandle, TextureOptions, Vec2,
+};
 use std::f32::consts::{PI, TAU};
 use std::time::{Duration, Instant};
+
+const FLAKE_TILE: usize = 40;
+const FLAKE_SSAA: usize = 4;
+const FLAKE_HI: usize = FLAKE_TILE * FLAKE_SSAA; // 160x160 supersampled per crystal
+const FLAKE_VARIANTS: usize = 4; // 0 = star, 1 = dendrite, 2 = ornate dendrite, 3 = soft bokeh
+const ATLAS_W: usize = FLAKE_TILE * FLAKE_VARIANTS; // 160
+const ATLAS_H: usize = FLAKE_TILE; // 40
+
+const GARLAND_H: usize = 54;
+const GARLAND_SSAA: usize = 2;
 
 struct SnowFlake {
     nx: f32,    // normalized x [0.0..1.0]
@@ -11,22 +22,14 @@ struct SnowFlake {
     freq: f32,  // sine sway frequency
     angle: f32, // current rotation angle (rad)
     spin: f32,  // rotation speed (rad/s)
-    kind: u8,   // 0 = tiny 6-point ice star, 1 = branched crystal, 2 = full dendrite
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct CapCacheKey {
-    seed: u64,
-    x0: i32,
-    y0: i32,
-    w: i32,
-    light: bool,
+    kind: u8,   // 0..=3 matching atlas tile
 }
 
 pub struct SnowOverlay {
     flakes: Vec<SnowFlake>,
-    surfaces: Vec<(Rect, u64)>,
-    cap_cache: HashMap<CapCacheKey, (Mesh, Vec<Vec<Pos2>>)>,
+    atlas_tex: Option<TextureHandle>,
+    garland_key: Option<(usize, bool)>,
+    garland_tex: Option<TextureHandle>,
     elapsed: f32,
     last_frame: Option<Instant>,
 }
@@ -44,16 +47,526 @@ fn xorshift64(seed: &mut u64) -> f32 {
     ((*seed >> 40) as f32) / ((1u64 << 24) as f32)
 }
 
+fn hash2d(x: i32, y: i32) -> f32 {
+    let mut n = (x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263)) as u32;
+    n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
+    n ^= n >> 16;
+    (n as f32) / (u32::MAX as f32)
+}
+
+fn value_noise_2d(x: f32, y: f32) -> f32 {
+    let xi = x.floor() as i32;
+    let yi = y.floor() as i32;
+    let xf = x - xi as f32;
+    let yf = y - yi as f32;
+    let u = xf * xf * (3.0 - 2.0 * xf);
+    let v = yf * yf * (3.0 - 2.0 * yf);
+    let n00 = hash2d(xi, yi);
+    let n10 = hash2d(xi + 1, yi);
+    let n01 = hash2d(xi, yi + 1);
+    let n11 = hash2d(xi + 1, yi + 1);
+    let nx0 = n00 + (n10 - n00) * u;
+    let nx1 = n01 + (n11 - n01) * u;
+    nx0 + (nx1 - nx0) * v
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn dist_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if len_sq <= 1e-6 {
+        return (p - a).length();
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    (p - (a + ab * t)).length()
+}
+
+fn gaussian_kernel(sigma: f32, radius: usize) -> Vec<f32> {
+    let mut k = Vec::with_capacity(radius * 2 + 1);
+    let denom = 2.0 * sigma * sigma;
+    let mut sum = 0.0_f32;
+    for i in -(radius as isize)..=(radius as isize) {
+        let v = (-((i * i) as f32) / denom).exp();
+        k.push(v);
+        sum += v;
+    }
+    for v in &mut k {
+        *v /= sum;
+    }
+    k
+}
+
+fn blur_separable(src: &[f32], w: usize, h: usize, sigma: f32, radius: usize) -> Vec<f32> {
+    let kernel = gaussian_kernel(sigma, radius);
+    let mut tmp = vec![0.0_f32; w * h];
+    let mut dst = vec![0.0_f32; w * h];
+    let r = radius as isize;
+
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = 0.0_f32;
+            for (ki, &kw) in kernel.iter().enumerate() {
+                let sx = (x as isize + ki as isize - r).clamp(0, w as isize - 1) as usize;
+                acc += src[row + sx] * kw;
+            }
+            tmp[row + x] = acc;
+        }
+    }
+
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let mut acc = 0.0_f32;
+            for (ki, &kw) in kernel.iter().enumerate() {
+                let sy = (y as isize + ki as isize - r).clamp(0, h as isize - 1) as usize;
+                acc += tmp[sy * w + x] * kw;
+            }
+            dst[row + x] = acc;
+        }
+    }
+    dst
+}
+
+fn hi_seg_mask(mask: &mut [f32], a: Vec2, b: Vec2, half_w: f32, feather: f32) {
+    let min_x = ((a.x.min(b.x) - half_w - feather - 1.0).floor() as isize).max(0) as usize;
+    let max_x = ((a.x.max(b.x) + half_w + feather + 1.0).ceil() as isize)
+        .min(FLAKE_HI as isize - 1) as usize;
+    let min_y = ((a.y.min(b.y) - half_w - feather - 1.0).floor() as isize).max(0) as usize;
+    let max_y = ((a.y.max(b.y) + half_w + feather + 1.0).ceil() as isize)
+        .min(FLAKE_HI as isize - 1) as usize;
+
+    for y in min_y..=max_y {
+        let py = y as f32 + 0.5;
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5;
+            let d = dist_to_segment(Vec2::new(px, py), a, b);
+            let cov = 1.0 - smoothstep((half_w - feather).max(0.0), half_w + feather, d);
+            let idx = y * FLAKE_HI + x;
+            if cov > mask[idx] {
+                mask[idx] = cov;
+            }
+        }
+    }
+}
+
+fn hi_hex_ring(mask: &mut [f32], center: Vec2, radius: f32, half_w: f32, feather: f32) {
+    let verts: [Vec2; 6] = std::array::from_fn(|i| {
+        let a = (i as f32) * (PI / 3.0);
+        center + Vec2::new(a.cos(), a.sin()) * radius
+    });
+    for i in 0..6 {
+        hi_seg_mask(mask, verts[i], verts[(i + 1) % 6], half_w, feather);
+    }
+}
+
+fn hi_disc_mask(mask: &mut [f32], center: Vec2, radius: f32, feather: f32) {
+    let min_x = ((center.x - radius - feather - 1.0).floor() as isize).max(0) as usize;
+    let max_x = ((center.x + radius + feather + 1.0).ceil() as isize)
+        .min(FLAKE_HI as isize - 1) as usize;
+    let min_y = ((center.y - radius - feather - 1.0).floor() as isize).max(0) as usize;
+    let max_y = ((center.y + radius + feather + 1.0).ceil() as isize)
+        .min(FLAKE_HI as isize - 1) as usize;
+
+    for y in min_y..=max_y {
+        let py = y as f32 + 0.5;
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5;
+            let d = (Vec2::new(px, py) - center).length();
+            let cov = 1.0 - smoothstep((radius - feather).max(0.0), radius + feather, d);
+            let idx = y * FLAKE_HI + x;
+            if cov > mask[idx] {
+                mask[idx] = cov;
+            }
+        }
+    }
+}
+
+/// Builds a 160×40 HD sprite atlas (4 tiles × 40×40), each rendered at 160×160 and 4×4 box-downsampled.
+pub(crate) fn build_snowflake_atlas_image() -> ColorImage {
+    let mut pixels = vec![Color32::TRANSPARENT; ATLAS_W * ATLAS_H];
+    let center = Vec2::new(FLAKE_HI as f32 * 0.5, FLAKE_HI as f32 * 0.5);
+
+    for kind in 0..FLAKE_VARIANTS {
+        let mut hi = vec![0.0_f32; FLAKE_HI * FLAKE_HI];
+
+        match kind {
+            0 => {
+                // Crisp 6-arm star crystal with hexagonal core plate and one tier of barbs
+                let radius = 58.0;
+                for i in 0..6 {
+                    let a = (i as f32) * (PI / 3.0);
+                    let dir = Vec2::new(a.cos(), a.sin());
+                    hi_seg_mask(&mut hi, center, center + dir * radius, 3.6, 2.2);
+                    let o = center + dir * (radius * 0.56);
+                    let l = radius * 0.32;
+                    for sign in [-1.0_f32, 1.0_f32] {
+                        let ba = a + sign * 48.0_f32.to_radians();
+                        hi_seg_mask(&mut hi, o, o + Vec2::new(ba.cos(), ba.sin()) * l, 2.8, 2.0);
+                    }
+                }
+                hi_disc_mask(&mut hi, center, 9.5, 2.4);
+            }
+            1 => {
+                // Classic 6-branch dendrite with hexagonal inner ring and 2 branch tiers
+                let radius = 64.0;
+                hi_hex_ring(&mut hi, center, 17.5, 2.6, 1.8);
+                for i in 0..6 {
+                    let a = (i as f32) * (PI / 3.0);
+                    let dir = Vec2::new(a.cos(), a.sin());
+                    hi_seg_mask(&mut hi, center, center + dir * radius, 3.4, 2.0);
+
+                    let o1 = center + dir * (radius * 0.64);
+                    let l1 = radius * 0.30;
+                    let o2 = center + dir * (radius * 0.38);
+                    let l2 = radius * 0.28;
+                    for sign in [-1.0_f32, 1.0_f32] {
+                        let ba = a + sign * 50.0_f32.to_radians();
+                        let bdir = Vec2::new(ba.cos(), ba.sin());
+                        hi_seg_mask(&mut hi, o1, o1 + bdir * l1, 2.5, 1.9);
+                        hi_seg_mask(&mut hi, o2, o2 + bdir * l2, 2.7, 1.9);
+                    }
+                    // Tiny diamond tip cap
+                    hi_disc_mask(&mut hi, center + dir * (radius - 2.0), 4.0, 1.8);
+                }
+                hi_disc_mask(&mut hi, center, 7.5, 2.2);
+            }
+            2 => {
+                // Ornate dendrite with forked tips, 2 feathery tiers, and delicate diamond facets
+                let radius = 66.0;
+                hi_hex_ring(&mut hi, center, 14.0, 2.6, 1.8);
+                hi_hex_ring(&mut hi, center, 28.0, 2.2, 1.8);
+                for i in 0..6 {
+                    let a = (i as f32) * (PI / 3.0);
+                    let dir = Vec2::new(a.cos(), a.sin());
+                    hi_seg_mask(&mut hi, center, center + dir * (radius - 5.0), 3.3, 2.0);
+
+                    // Forked tip
+                    let fork_o = center + dir * (radius - 13.0);
+                    for sign in [-1.0_f32, 1.0_f32] {
+                        let fa = a + sign * 38.0_f32.to_radians();
+                        hi_seg_mask(&mut hi, fork_o, fork_o + Vec2::new(fa.cos(), fa.sin()) * 14.0, 2.3, 1.8);
+                    }
+
+                    // Two feathery tiers along each arm
+                    let o1 = center + dir * (radius * 0.56);
+                    let o2 = center + dir * (radius * 0.34);
+                    for sign in [-1.0_f32, 1.0_f32] {
+                        let ba = a + sign * 52.0_f32.to_radians();
+                        let bdir = Vec2::new(ba.cos(), ba.sin());
+                        hi_seg_mask(&mut hi, o1, o1 + bdir * 20.5, 2.5, 1.8);
+                        hi_seg_mask(&mut hi, o2, o2 + bdir * 16.5, 2.4, 1.8);
+                    }
+                    // Diamond facet near mid-arm
+                    hi_disc_mask(&mut hi, center + dir * (radius * 0.72), 4.6, 1.8);
+                }
+                hi_disc_mask(&mut hi, center, 6.8, 2.0);
+            }
+            _ => {
+                // Soft distant out-of-focus snow particle (natural depth bokeh)
+                for y in 0..FLAKE_HI {
+                    let py = y as f32 + 0.5;
+                    for x in 0..FLAKE_HI {
+                        let px = x as f32 + 0.5;
+                        let d = (Vec2::new(px, py) - center).length();
+                        let disc = 1.0 - smoothstep(14.0, 52.0, d);
+                        hi[y * FLAKE_HI + x] = disc * disc;
+                    }
+                }
+            }
+        }
+
+        // 4×4 box downsample (true 4× SSAA) into 40×40 tile
+        let mut core = vec![0.0_f32; FLAKE_TILE * FLAKE_TILE];
+        for ty in 0..FLAKE_TILE {
+            for tx in 0..FLAKE_TILE {
+                let mut sum = 0.0_f32;
+                for sy in 0..FLAKE_SSAA {
+                    let row = (ty * FLAKE_SSAA + sy) * FLAKE_HI;
+                    for sx in 0..FLAKE_SSAA {
+                        sum += hi[row + tx * FLAKE_SSAA + sx];
+                    }
+                }
+                core[ty * FLAKE_TILE + tx] = sum / (FLAKE_SSAA * FLAKE_SSAA) as f32;
+            }
+        }
+
+        // Keep crystals crisp with a subtle frosty halo so edges never look harsh or muddy.
+        let aura = blur_separable(&core, FLAKE_TILE, FLAKE_TILE, 1.2, 3);
+        let x_off = kind * FLAKE_TILE;
+        for y in 0..FLAKE_TILE {
+            for x in 0..FLAKE_TILE {
+                let idx = y * FLAKE_TILE + x;
+                let a = if kind == 3 {
+                    core[idx] * 0.85
+                } else {
+                    (core[idx] * 0.95 + aura[idx] * 0.26).clamp(0.0, 1.0)
+                };
+                let edge_guard =
+                    if x == 0 || y == 0 || x + 1 == FLAKE_TILE || y + 1 == FLAKE_TILE {
+                        0.0
+                    } else {
+                        a
+                    };
+                let a_u8 = (edge_guard * 255.0).round() as u8;
+                pixels[y * ATLAS_W + x_off + x] =
+                    Color32::from_rgba_unmultiplied(255, 255, 255, a_u8);
+            }
+        }
+    }
+
+    ColorImage::new([ATLAS_W, ATLAS_H], pixels)
+}
+
+/// Builds a native-resolution 2×-supersampled top snowbank with glossy hanging icicles and subtle drop shadow.
+pub(crate) fn build_snow_garland_image(width_px: usize, is_light: bool) -> ColorImage {
+    let w_out = width_px.clamp(320, 2560);
+    let h_out = GARLAND_H;
+    let w = w_out * GARLAND_SSAA;
+    let h = h_out * GARLAND_SSAA;
+    let ss = GARLAND_SSAA as f32;
+
+    // Snowbank profile computed once per supersampled X column.
+    let mut bank_bottom = vec![0.0_f32; w];
+    for (x, slot) in bank_bottom.iter_mut().enumerate() {
+        let u = x as f32 / (w - 1) as f32;
+        let corner_l = (1.0 - smoothstep(0.0, 0.085, u)) * 5.6;
+        let corner_r = smoothstep(0.905, 1.0, u) * 7.2;
+        let wave = 1.65 * (u * TAU * 4.5 + 0.4).sin()
+            + 0.95 * (u * TAU * 10.5 + 1.8).sin()
+            + 0.55 * (u * TAU * 21.0 + 0.7).cos()
+            + 0.40 * (value_noise_2d(u * 38.0, 1.3) - 0.5);
+        *slot = (4.8 + corner_l + corner_r + wave).clamp(2.4, 14.5) * ss;
+    }
+
+    // Crisp glossy hanging icicles placed organically (prominent at left/right corners matching reference).
+    // (u_pos, base_half_width_px, length_px)
+    let icicle_specs: &[(f32, f32, f32)] = &[
+        (0.008, 3.6, 22.0),
+        (0.019, 2.4, 13.5),
+        (0.032, 3.2, 24.5),
+        (0.044, 2.2, 11.0),
+        (0.118, 2.3, 8.5),
+        (0.245, 2.1, 7.5),
+        (0.392, 2.4, 9.0),
+        (0.548, 2.2, 8.0),
+        (0.712, 2.5, 9.5),
+        (0.842, 2.2, 8.5),
+        (0.946, 2.8, 17.0),
+        (0.958, 3.6, 26.0),
+        (0.969, 4.4, 38.5),
+        (0.980, 3.0, 20.5),
+        (0.990, 4.0, 34.0),
+        (0.997, 2.4, 14.5),
+    ];
+
+    struct IciclePx {
+        x0: f32,
+        x_min: usize,
+        x_max: usize,
+        hw: f32,
+        y_start: f32,
+        y_end: f32,
+    }
+    let icicles: Vec<IciclePx> = icicle_specs
+        .iter()
+        .map(|&(u, hw_px, len_px)| {
+            let x0 = u * (w as f32 - 1.0);
+            let hw = hw_px * ss;
+            let xi = (x0.round() as usize).min(w - 1);
+            let y_start = (bank_bottom[xi] - 3.6 * ss).max(1.0);
+            let y_end = (y_start + len_px * ss).min(h as f32 - 2.5 * ss);
+            let pad = (hw + 3.0 * ss).ceil() as isize;
+            let x_min = (x0 as isize - pad).max(0) as usize;
+            let x_max = (x0 as isize + pad).min(w as isize - 1) as usize;
+            IciclePx {
+                x0,
+                x_min,
+                x_max,
+                hw,
+                y_start,
+                y_end,
+            }
+        })
+        .collect();
+
+    let mut hi_r = vec![0.0_f32; w * h];
+    let mut hi_g = vec![0.0_f32; w * h];
+    let mut hi_b = vec![0.0_f32; w * h];
+    let mut hi_a = vec![0.0_f32; w * h];
+
+    // 1) Render soft drop shadow directly beneath snowbank contour
+    let shadow_col = if is_light {
+        (0.28_f32, 0.42_f32, 0.62_f32, 0.22_f32)
+    } else {
+        (0.02_f32, 0.04_f32, 0.09_f32, 0.48_f32)
+    };
+    for y in 0..h {
+        let fy = y as f32 + 0.5;
+        let row = y * w;
+        for (x, &bh) in bank_bottom.iter().enumerate() {
+            if fy > bh - 0.5 * ss && fy < bh + 4.8 * ss {
+                let st = ((fy - (bh - 0.5 * ss)) / (5.3 * ss)).clamp(0.0, 1.0);
+                let sa = (1.0 - st) * (1.0 - st) * shadow_col.3;
+                hi_r[row + x] = shadow_col.0 * sa;
+                hi_g[row + x] = shadow_col.1 * sa;
+                hi_b[row + x] = shadow_col.2 * sa;
+                hi_a[row + x] = sa;
+            }
+        }
+    }
+
+    // 2) Composite crisp glossy hanging icicles (behind the snow lip)
+    for ic in &icicles {
+        let span_y = (ic.y_end - ic.y_start).max(1.0);
+        let y_min = (ic.y_start.floor() as usize).min(h - 1);
+        let y_max = (ic.y_end.ceil() as usize).min(h - 1);
+        for y in y_min..=y_max {
+            let fy = y as f32 + 0.5;
+            let t = ((fy - ic.y_start) / span_y).clamp(0.0, 1.0);
+            // Smooth tapered frozen-drop silhouette with subtle organic bulge near top
+            let cur_hw = ic.hw * (1.0 - t).powf(1.22) * (1.0 + 0.14 * (t * PI).sin());
+            let tip_fade = 1.0 - smoothstep(ic.y_end - 2.6 * ss, ic.y_end + 0.4 * ss, fy);
+            let row = y * w;
+
+            for x in ic.x_min..=ic.x_max {
+                let fx = x as f32 + 0.5;
+                let dx = fx - ic.x0;
+                let adx = dx.abs();
+                if adx > cur_hw + 1.4 * ss {
+                    continue;
+                }
+                let cov =
+                    (1.0 - smoothstep((cur_hw - 0.65 * ss).max(0.0), cur_hw + 0.9 * ss, adx))
+                        * tip_fade;
+                if cov <= 0.002 {
+                    continue;
+                }
+
+                // Glossy vertical specular highlight slightly left of center
+                let rel_x = dx / cur_hw.max(0.5);
+                let spec = (-((rel_x + 0.30) * (rel_x + 0.30)) / 0.095).exp()
+                    * (1.0 - t * 0.45);
+                let rim = smoothstep(0.60, 0.98, rel_x.abs()) * 0.35;
+                let (cr, cg, cb, base_a) = if is_light {
+                    (
+                        (0.66 + 0.32 * spec + 0.16 * rim).min(1.0),
+                        (0.80 + 0.19 * spec + 0.12 * rim).min(1.0),
+                        (0.96 + 0.04 * spec).min(1.0),
+                        0.76 - 0.18 * t,
+                    )
+                } else {
+                    (
+                        (0.64 + 0.35 * spec + 0.16 * rim).min(1.0),
+                        (0.80 + 0.20 * spec + 0.12 * rim).min(1.0),
+                        (0.98 + 0.02 * spec).min(1.0),
+                        0.84 - 0.20 * t,
+                    )
+                };
+
+                let src_a = (cov * base_a).clamp(0.0, 1.0);
+                let idx = row + x;
+                let inv = 1.0 - src_a;
+                hi_r[idx] = cr * src_a + hi_r[idx] * inv;
+                hi_g[idx] = cg * src_a + hi_g[idx] * inv;
+                hi_b[idx] = cb * src_a + hi_b[idx] * inv;
+                hi_a[idx] = src_a + hi_a[idx] * inv;
+            }
+        }
+    }
+
+    // 3) Composite sculpted powdery snowbank crest overlapping the top of the icicles
+    for y in 0..h {
+        let fy = y as f32 + 0.5;
+        let top_fade = smoothstep(0.0, 1.2 * ss, fy);
+        let row = y * w;
+        for (x, &bh) in bank_bottom.iter().enumerate() {
+            if fy > bh + 1.2 * ss {
+                continue;
+            }
+            let cov = (1.0 - smoothstep(bh - 0.9 * ss, bh + 0.9 * ss, fy)) * top_fade;
+            if cov <= 0.002 {
+                continue;
+            }
+            let shade = (fy / bh.max(1.0)).clamp(0.0, 1.0);
+            let grain = (value_noise_2d(x as f32 * 0.22, y as f32 * 0.22) - 0.5) * 0.06;
+            let (cr, cg, cb) = if is_light {
+                (
+                    (0.96 - 0.14 * shade * shade + grain).clamp(0.0, 1.0),
+                    (0.98 - 0.09 * shade * shade + grain).clamp(0.0, 1.0),
+                    1.00,
+                )
+            } else {
+                (
+                    (0.98 - 0.24 * shade * shade + grain).clamp(0.0, 1.0),
+                    (0.99 - 0.15 * shade * shade + grain).clamp(0.0, 1.0),
+                    (1.00 - 0.04 * shade * shade).clamp(0.0, 1.0),
+                )
+            };
+            let src_a = (cov * 0.97).clamp(0.0, 1.0);
+            let idx = row + x;
+            let inv = 1.0 - src_a;
+            hi_r[idx] = cr * src_a + hi_r[idx] * inv;
+            hi_g[idx] = cg * src_a + hi_g[idx] * inv;
+            hi_b[idx] = cb * src_a + hi_b[idx] * inv;
+            hi_a[idx] = src_a + hi_a[idx] * inv;
+        }
+    }
+
+    // 2×2 box downsample (true 2× SSAA) to native screen width
+    let mut pixels = vec![Color32::TRANSPARENT; w_out * h_out];
+    for ty in 0..h_out {
+        for tx in 0..w_out {
+            let mut ar = 0.0_f32;
+            let mut ag = 0.0_f32;
+            let mut ab = 0.0_f32;
+            let mut aa = 0.0_f32;
+            for sy in 0..GARLAND_SSAA {
+                let row = (ty * GARLAND_SSAA + sy) * w;
+                for sx in 0..GARLAND_SSAA {
+                    let i = row + tx * GARLAND_SSAA + sx;
+                    ar += hi_r[i];
+                    ag += hi_g[i];
+                    ab += hi_b[i];
+                    aa += hi_a[i];
+                }
+            }
+            let a = (aa * 0.25).clamp(0.0, 1.0);
+            if a > 0.002 {
+                let inv = 0.25 / a;
+                let rr = (ar * inv).clamp(0.0, 1.0);
+                let gg = (ag * inv).clamp(0.0, 1.0);
+                let bb = (ab * inv).clamp(0.0, 1.0);
+                pixels[ty * w_out + tx] = Color32::from_rgba_unmultiplied(
+                    (rr * 255.0).round() as u8,
+                    (gg * 255.0).round() as u8,
+                    (bb * 255.0).round() as u8,
+                    (a * 255.0).round() as u8,
+                );
+            }
+        }
+    }
+
+    ColorImage::new([w_out, h_out], pixels)
+}
+
 impl SnowOverlay {
     pub fn new() -> Self {
         let mut seed: u64 = 0x2026_1231_CAFE_BABE;
-        let count = 56usize;
+        let count = 46usize;
         let mut flakes = Vec::with_capacity(count);
         for _ in 0..count {
             let depth = 0.35 + xorshift64(&mut seed) * 0.65;
-            let kind = if depth < 0.56 {
+            let r = xorshift64(&mut seed);
+            let kind = if depth < 0.50 && r < 0.36 {
+                3 // soft distant bokeh depth flake
+            } else if depth < 0.60 {
                 0
-            } else if depth < 0.80 {
+            } else if depth < 0.84 {
                 1
             } else {
                 2
@@ -65,33 +578,50 @@ impl SnowOverlay {
                 phase: xorshift64(&mut seed) * TAU,
                 freq: 0.42 + xorshift64(&mut seed) * 0.78,
                 angle: xorshift64(&mut seed) * TAU,
-                spin: (xorshift64(&mut seed) - 0.5) * 1.15,
+                spin: (xorshift64(&mut seed) - 0.5) * 0.90,
                 kind,
             });
         }
         Self {
             flakes,
-            surfaces: Vec::with_capacity(8),
-            cap_cache: HashMap::with_capacity(8),
+            atlas_tex: None,
+            garland_key: None,
+            garland_tex: None,
             elapsed: 0.0,
             last_frame: None,
         }
     }
 
-    pub fn begin_frame(&mut self) {
-        self.surfaces.clear();
-    }
+    fn ensure_textures(
+        &mut self,
+        ctx: &egui::Context,
+        width_px: usize,
+        is_light: bool,
+    ) -> (egui::TextureId, egui::TextureId) {
+        let atlas = self.atlas_tex.get_or_insert_with(|| {
+            ctx.load_texture(
+                "rct_snow_atlas_hd",
+                build_snowflake_atlas_image(),
+                TextureOptions::LINEAR,
+            )
+        });
 
-    pub fn register_surface(&mut self, rect: Rect, seed: u64) {
-        if rect.width() >= 120.0 && rect.height() >= 30.0 && rect.is_positive() {
-            self.surfaces.push((rect, seed));
+        let w_key = width_px.clamp(320, 2560);
+        let key = (w_key, is_light);
+        if self.garland_key != Some(key) || self.garland_tex.is_none() {
+            self.garland_tex = Some(ctx.load_texture(
+                "rct_snow_garland_hd",
+                build_snow_garland_image(w_key, is_light),
+                TextureOptions::LINEAR,
+            ));
+            self.garland_key = Some(key);
         }
+        (atlas.id(), self.garland_tex.as_ref().unwrap().id())
     }
 
     pub fn paint(&mut self, ctx: &egui::Context, enabled: bool, paused: bool) {
         if !enabled || paused {
             self.last_frame = None;
-            self.surfaces.clear();
             return;
         }
 
@@ -106,56 +636,40 @@ impl SnowOverlay {
         let rect = ctx.content_rect();
         let w = rect.width().max(100.0);
         let h = rect.height().max(100.0);
+        let is_light = crate::theme::is_light();
 
+        let (atlas_id, garland_id) = self.ensure_textures(ctx, w.round() as usize, is_light);
+
+        // Render on Order::Middle so snow sits above panels yet automatically dims behind all Order::Foreground modals.
         let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
+            egui::Order::Middle,
             egui::Id::unique("rct_new_year_snow"),
         ));
 
-        let is_light = crate::theme::is_light();
+        // 1) Native-resolution HD sculpted snowbank + glossy hanging icicles right along the 34px titlebar seam
+        let garland_rect = Rect::from_min_max(
+            Pos2::new(rect.min.x, rect.min.y + 32.0),
+            Pos2::new(rect.max.x, rect.min.y + 32.0 + GARLAND_H as f32),
+        );
+        let mut g_mesh = Mesh::with_texture(garland_id);
+        g_mesh.add_rect_with_uv(
+            garland_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        painter.add(egui::Shape::mesh(g_mesh));
 
-        // 1) Cached sculpted snow caps resting on top edges of main app panels
-        if self.cap_cache.len() > 24 {
-            self.cap_cache.clear();
-        }
-        let hi_color = if is_light {
-            Color32::from_rgba_unmultiplied(96, 165, 250, 165)
-        } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 190)
-        };
-        let hi_stroke = Stroke::new(1.0, hi_color);
-        for &(surface, seed) in &self.surfaces {
-            let key = CapCacheKey {
-                seed,
-                x0: surface.min.x.round() as i32,
-                y0: surface.min.y.round() as i32,
-                w: surface.width().round() as i32,
-                light: is_light,
-            };
-            let entry = self
-                .cap_cache
-                .entry(key)
-                .or_insert_with(|| build_snow_cap_mesh(surface, seed));
-            if !entry.0.is_empty() {
-                painter.add(egui::Shape::mesh(entry.0.clone()));
-            }
-            for pts in &entry.1 {
-                if pts.len() >= 2 {
-                    painter.add(egui::Shape::line(pts.clone(), hi_stroke));
-                }
-            }
-        }
+        // 2) Single batched textured mesh for all 46 HD 4×-SSAA rotating snowflakes (1 draw call)
+        let mut flake_mesh = Mesh::with_texture(atlas_id);
+        flake_mesh.vertices.reserve(self.flakes.len() * 4);
+        flake_mesh.indices.reserve(self.flakes.len() * 6);
 
-        // 2) Single batched mesh for all 56 rotating crystalline 6-point snowflakes (1 GPU draw call!)
-        let mut flake_mesh = Mesh::default();
-        flake_mesh.vertices.reserve(2400);
-        flake_mesh.indices.reserve(3600);
-
+        let uv_step = 1.0 / (FLAKE_VARIANTS as f32);
         for flake in &mut self.flakes {
-            let speed_y = 16.0 + flake.depth * 36.0; // px/s
+            let speed_y = 14.0 + flake.depth * 32.0; // px/s
             let sway_x =
-                (self.elapsed * flake.freq + flake.phase).sin() * (7.0 + flake.depth * 13.0);
-            let wind_x = 3.5 * flake.depth;
+                (self.elapsed * flake.freq + flake.phase).sin() * (6.0 + flake.depth * 11.0);
+            let wind_x = 3.2 * flake.depth;
 
             flake.ny += (speed_y * dt) / h;
             flake.nx += ((wind_x + sway_x) * dt) / w;
@@ -170,21 +684,45 @@ impl SnowOverlay {
                 flake.nx += 1.06;
             }
 
-            let pos = Pos2::new(rect.min.x + flake.nx * w, rect.min.y + flake.ny * h);
-            let radius = 2.6 + flake.depth * 4.4;
-            let alpha = (46.0 + flake.depth * 105.0) as u8;
-            let (core, halo) = if is_light {
-                (
-                    Color32::from_rgba_unmultiplied(72, 138, 224, (alpha as f32 * 0.92) as u8),
-                    Color32::from_rgba_unmultiplied(147, 197, 253, (alpha / 4).max(8)),
-                )
+            let center = Pos2::new(rect.min.x + flake.nx * w, rect.min.y + flake.ny * h);
+            let half_size = 5.5 + flake.depth * 6.5;
+            let tint = if is_light {
+                let a = (44.0 + flake.depth * 101.0) as u8;
+                Color32::from_rgba_unmultiplied(78, 140, 222, a)
             } else {
-                (
-                    Color32::from_rgba_unmultiplied(236, 246, 255, alpha),
-                    Color32::from_rgba_unmultiplied(195, 224, 255, (alpha / 6).max(4)),
-                )
+                let a = (52.0 + flake.depth * 113.0) as u8;
+                Color32::from_rgba_unmultiplied(234, 245, 255, a)
             };
-            push_snowflake_mesh(&mut flake_mesh, pos, radius, flake.angle, flake.kind, core, halo);
+
+            let (sin_a, cos_a) = flake.angle.sin_cos();
+            let rx = Vec2::new(cos_a * half_size, sin_a * half_size);
+            let ry = Vec2::new(-sin_a * half_size, cos_a * half_size);
+
+            let u0 = (flake.kind as f32) * uv_step;
+            let u1 = u0 + uv_step;
+            let base = flake_mesh.vertices.len() as u32;
+            flake_mesh.vertices.push(egui::epaint::Vertex {
+                pos: center - rx - ry,
+                uv: Pos2::new(u0, 0.0),
+                color: tint,
+            });
+            flake_mesh.vertices.push(egui::epaint::Vertex {
+                pos: center + rx - ry,
+                uv: Pos2::new(u1, 0.0),
+                color: tint,
+            });
+            flake_mesh.vertices.push(egui::epaint::Vertex {
+                pos: center + rx + ry,
+                uv: Pos2::new(u1, 1.0),
+                color: tint,
+            });
+            flake_mesh.vertices.push(egui::epaint::Vertex {
+                pos: center - rx + ry,
+                uv: Pos2::new(u0, 1.0),
+                color: tint,
+            });
+            flake_mesh.add_triangle(base, base + 1, base + 2);
+            flake_mesh.add_triangle(base, base + 2, base + 3);
         }
 
         if !flake_mesh.is_empty() {
@@ -196,241 +734,62 @@ impl SnowOverlay {
     }
 }
 
-pub(crate) fn push_segment_quad(
-    mesh: &mut Mesh,
-    a: Pos2,
-    b: Pos2,
-    half_w: f32,
-    color: Color32,
-) {
-    let d = b - a;
-    let len = d.length();
-    if len <= 0.001 {
-        return;
-    }
-    let n = Vec2::new(-d.y / len, d.x / len) * half_w;
-    let base = mesh.vertices.len() as u32;
-    mesh.colored_vertex(a + n, color);
-    mesh.colored_vertex(a - n, color);
-    mesh.colored_vertex(b + n, color);
-    mesh.colored_vertex(b - n, color);
-    mesh.add_triangle(base, base + 1, base + 2);
-    mesh.add_triangle(base + 1, base + 3, base + 2);
-}
-
-fn push_diamond_glow(mesh: &mut Mesh, center: Pos2, r: f32, color: Color32) {
-    let base = mesh.vertices.len() as u32;
-    mesh.colored_vertex(Pos2::new(center.x, center.y - r), color);
-    mesh.colored_vertex(Pos2::new(center.x + r, center.y), color);
-    mesh.colored_vertex(Pos2::new(center.x, center.y + r), color);
-    mesh.colored_vertex(Pos2::new(center.x - r, center.y), color);
-    mesh.add_triangle(base, base + 1, base + 2);
-    mesh.add_triangle(base, base + 2, base + 3);
-}
-
-fn push_snowflake_mesh(
-    mesh: &mut Mesh,
-    center: Pos2,
-    radius: f32,
-    angle: f32,
-    kind: u8,
-    color: Color32,
-    halo: Color32,
-) {
-    if kind == 2 {
-        push_diamond_glow(mesh, center, radius * 0.95, halo);
-    }
-
-    let half_w: f32 = if kind == 0 {
-        0.42
-    } else if kind == 1 {
-        0.50
-    } else {
-        0.58
-    };
-    let barb_hw = (half_w * 0.80).max(0.36);
-
-    for i in 0..3 {
-        let a = angle + (i as f32) * (PI / 3.0);
-        let dir = Vec2::new(a.cos(), a.sin());
-        push_segment_quad(mesh, center - dir * radius, center + dir * radius, half_w, color);
-    }
-
-    if kind >= 1 {
-        let barb_angle = 48.0_f32.to_radians();
-        for i in 0..6 {
-            let a = angle + (i as f32) * (PI / 3.0);
-            let dir = Vec2::new(a.cos(), a.sin());
-
-            let origin_outer = center + dir * (radius * 0.58);
-            let len_outer = radius * 0.34;
-            for sign in [-1.0_f32, 1.0_f32] {
-                let ba = a + sign * barb_angle;
-                let tip = origin_outer + Vec2::new(ba.cos(), ba.sin()) * len_outer;
-                push_segment_quad(mesh, origin_outer, tip, barb_hw, color);
-            }
-
-            if kind == 2 {
-                let origin_inner = center + dir * (radius * 0.34);
-                let len_inner = radius * 0.24;
-                for sign in [-1.0_f32, 1.0_f32] {
-                    let ba = a + sign * barb_angle;
-                    let tip = origin_inner + Vec2::new(ba.cos(), ba.sin()) * len_inner;
-                    push_segment_quad(mesh, origin_inner, tip, barb_hw, color);
-                }
-            }
-        }
-        push_diamond_glow(mesh, center, if kind == 2 { 1.15 } else { 0.85 }, color);
-    }
-}
-
-/// Builds a restrained, organic snow-drift mesh sitting along `rect`'s top edge.
-/// Covers ~55-65% of the edge in 1-3 gentle mounds so panels look festive without clutter.
-pub(crate) fn build_snow_cap_mesh(rect: Rect, seed: u64) -> (Mesh, Vec<Vec<Pos2>>) {
-    let mut mesh = Mesh::default();
-    let mut highlights = Vec::new();
-    let usable_start = rect.min.x + 16.0;
-    let usable_end = rect.max.x - 16.0;
-    let usable_w = usable_end - usable_start;
-    if usable_w < 80.0 {
-        return (mesh, highlights);
-    }
-
-    let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517C_C1B7_2722_0A95;
-    let drift_count: usize = if usable_w >= 500.0 {
-        3
-    } else if usable_w >= 260.0 {
-        2
-    } else {
-        1
-    };
-
-    let slot_w = usable_w / (drift_count as f32);
-    let (top_color, bottom_color, edge_color) = if crate::theme::is_light() {
-        (
-            Color32::from_rgba_unmultiplied(255, 255, 255, 215),
-            Color32::from_rgba_unmultiplied(147, 197, 253, 125),
-            Color32::from_rgba_unmultiplied(191, 219, 254, 0),
-        )
-    } else {
-        (
-            Color32::from_rgba_unmultiplied(240, 247, 255, 165),
-            Color32::from_rgba_unmultiplied(200, 222, 248, 88),
-            Color32::from_rgba_unmultiplied(220, 236, 255, 0),
-        )
-    };
-
-    for d in 0..drift_count {
-        let coverage = 0.56 + xorshift64(&mut s) * 0.24;
-        let seg_w = (slot_w * coverage).clamp(52.0, 220.0);
-        let max_offset = (slot_w - seg_w).max(0.0);
-        let x0 = usable_start + (d as f32) * slot_w + xorshift64(&mut s) * max_offset;
-        let x1 = (x0 + seg_w).min(usable_end);
-        let actual_w = x1 - x0;
-        if actual_w < 40.0 {
-            continue;
-        }
-
-        let peak_up = 2.6 + xorshift64(&mut s) * 2.2;
-        let drape_down = 1.4 + xorshift64(&mut s) * 1.4;
-        let wobble_phase = xorshift64(&mut s) * TAU;
-        let wobble_freq = 2.0 + xorshift64(&mut s) * 1.5;
-
-        let samples = 22usize;
-        let base_idx = mesh.vertices.len() as u32;
-        let mut hi_line = Vec::with_capacity(samples + 1);
-
-        for i in 0..=samples {
-            let t = (i as f32) / (samples as f32);
-            let x = x0 + actual_w * t;
-            let env = (t * PI).sin().max(0.0).powf(0.85);
-            let ripple = 0.80 + 0.20 * (t * wobble_freq * PI + wobble_phase).sin();
-            let h_up = peak_up * env * ripple;
-            let h_down = drape_down * env * (0.85 + 0.15 * (t * 3.0 * PI + wobble_phase).cos());
-
-            let y_top = rect.min.y - h_up;
-            let y_bot = rect.min.y + h_down;
-
-            let tc = if i == 0 || i == samples {
-                edge_color
-            } else {
-                top_color
-            };
-            let bc = if i == 0 || i == samples {
-                edge_color
-            } else {
-                bottom_color
-            };
-
-            mesh.colored_vertex(Pos2::new(x, y_top), tc);
-            mesh.colored_vertex(Pos2::new(x, y_bot), bc);
-            hi_line.push(Pos2::new(x, y_top + 0.4));
-        }
-
-        for i in 0..samples as u32 {
-            let a = base_idx + i * 2;
-            let b = a + 1;
-            let c = a + 2;
-            let d = a + 3;
-            mesh.add_triangle(a, b, c);
-            mesh.add_triangle(b, d, c);
-        }
-
-        highlights.push(hi_line);
-    }
-
-    (mesh, highlights)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn snow_cap_mesh_is_valid_and_low_profile() {
-        let panel = Rect::from_min_max(Pos2::new(20.0, 100.0), Pos2::new(620.0, 500.0));
-        let (mesh, hi) = build_snow_cap_mesh(panel, 101);
+    fn snowflake_atlas_is_crisp_ssaa_with_clear_tile_borders() {
+        let img = build_snowflake_atlas_image();
+        assert_eq!(img.resolution(), [ATLAS_W, ATLAS_H]);
+        let pixels = img.pixels();
 
-        assert!(!mesh.is_empty());
-        assert_eq!(mesh.indices.len() % 3, 0);
-        for &idx in &mesh.indices {
-            assert!((idx as usize) < mesh.vertices.len());
+        let mut crisp_core = 0usize;
+        let mut soft_edge = 0usize;
+        for px in pixels {
+            if px.a() >= 200 {
+                crisp_core += 1;
+            } else if px.a() > 0 {
+                soft_edge += 1;
+            }
         }
-        assert!(!hi.is_empty());
+        assert!(crisp_core > 80, "expected crisp high-density crystal core pixels");
+        assert!(soft_edge > 200, "expected smooth supersampled AA edges");
 
-        for v in &mesh.vertices {
-            assert!(v.pos.x >= panel.min.x + 15.0 && v.pos.x <= panel.max.x - 15.0);
-            assert!(
-                v.pos.y >= panel.min.y - 6.0 && v.pos.y <= panel.min.y + 4.0,
-                "snow vertex y={} outside subtle band around {}",
-                v.pos.y,
-                panel.min.y
-            );
+        for kind in 0..FLAKE_VARIANTS {
+            let x0 = kind * FLAKE_TILE;
+            for x in 0..FLAKE_TILE {
+                assert_eq!(pixels[x0 + x].a(), 0);
+                assert_eq!(pixels[(ATLAS_H - 1) * ATLAS_W + x0 + x].a(), 0);
+            }
         }
     }
 
     #[test]
-    fn tiny_panel_skips_snow_cap() {
-        let tiny = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(80.0, 40.0));
-        let (mesh, hi) = build_snow_cap_mesh(tiny, 7);
-        assert!(mesh.is_empty());
-        assert!(hi.is_empty());
-    }
+    fn snow_garland_image_is_native_hd_with_icicles() {
+        let img = build_snow_garland_image(1280, false);
+        assert_eq!(img.resolution(), [1280, GARLAND_H]);
+        let pixels = img.pixels();
 
-    #[test]
-    fn segment_quad_builds_valid_triangles() {
-        let mut mesh = Mesh::default();
-        push_segment_quad(
-            &mut mesh,
-            Pos2::new(0.0, 0.0),
-            Pos2::new(10.0, 0.0),
-            0.5,
-            Color32::WHITE,
-        );
-        assert_eq!(mesh.vertices.len(), 4);
-        assert_eq!(mesh.indices.len(), 6);
-        for &idx in &mesh.indices {
-            assert!((idx as usize) < mesh.vertices.len());
+        let mut crest_white = 0usize;
+        let mut icicle_pixels = 0usize;
+        let mut aa_pixels = 0usize;
+        for y in 0..GARLAND_H {
+            for x in 0..1280 {
+                let p = pixels[y * 1280 + x];
+                if p.a() > 0 && p.a() < 220 {
+                    aa_pixels += 1;
+                }
+                if y <= 6 && p.a() > 210 {
+                    crest_white += 1;
+                }
+                if y >= 24 && p.a() > 40 {
+                    icicle_pixels += 1;
+                }
+            }
         }
+        assert!(crest_white > 400, "expected crisp bright powdery snowbank crest");
+        assert!(icicle_pixels > 40, "expected glossy hanging icicles near edges");
+        assert!(aa_pixels > 300, "expected smooth 2x SSAA edge pixels");
     }
 }

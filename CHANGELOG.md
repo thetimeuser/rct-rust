@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.3.1] - 2026-12-26
+
+### English
+- **Server identity verification**: first connection to a server prompts for host key confirmation; changed keys are rejected automatically before credentials are sent.
+- **System tray improvements**: added minimize and restore animations, preserved maximized and windowed states on restore, faster application exit, single-instance window activation, and a Stop MCP action in the tray menu.
+- **Snowfall animation update**: higher-detail snowfall and top edge decoration with hanging icicles that dim automatically behind modal dialogs.
+- **Reliability and security improvements**: safer file downloads without overwriting existing files, unsaved-change confirmations before closing tabs or exiting, background loading for local folders, stricter MCP permission and session controls, and safer Windows uninstall behavior.
+- **Interface wording**: refined application and installer texts to concise official descriptions.
+
+### Русский
+- **Проверка подлинности сервера**: при первом подключении запрашивается подтверждение ключа сервера; при изменении ключа соединение прерывается автоматически до отправки учётных данных.
+- **Улучшения системного трея**: добавлены анимации сворачивания и разворачивания, сохранение оконного и полноэкранного режимов, быстрый выход из приложения, активация уже запущенного окна и пункт остановки MCP в меню трея.
+- **Обновление анимации снега**: повышенная детализация снежинок и верхнего оформления с сосульками, корректное затемнение под диалоговыми окнами.
+- **Надёжность и безопасность**: скачивание без перезаписи существующих файлов, предупреждения о несохранённых изменениях перед закрытием вкладок и выходом, фоновая загрузка локальных папок, усиленный контроль прав и сессий MCP, безопасное удаление в Windows.
+- **Тексты интерфейса**: приведены к единому официальному стилю в приложении и установщике.
+
 ## [0.3.0] - 2026-12-26
 
 ### English

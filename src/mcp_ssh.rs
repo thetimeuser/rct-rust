@@ -1,6 +1,7 @@
+use crate::mcp_config::McpPermissions;
 use crate::ssh::{
-    connect_ssh, list_remote_dir, remove_dir_recursive, ConnectionParams, RemoteEntry,
-    SshClientHandler,
+    connect_ssh_with_policy, join_remote_path, list_remote_dir, remove_dir_recursive,
+    shell_quote_single, ConnectionParams, HostKeyPolicy, RemoteEntry, SshClientHandler,
 };
 use anyhow::{bail, Result};
 use russh::client::Handle;
@@ -85,7 +86,9 @@ impl McpSshPool {
                 map.remove(&profile_id);
             }
         }
-        let handle = Arc::new(connect_ssh(params).await?);
+        let handle = Arc::new(
+            connect_ssh_with_policy(params, HostKeyPolicy::StrictKnownOnly).await?,
+        );
         let mut map = self.conns.lock().await;
         map.insert(
             profile_id,
@@ -171,7 +174,13 @@ impl McpSshPool {
                 Err(e) => return Err(e.into()),
             };
 
-            if let Err(e) = ch.exec(true, command).await {
+            let secs = timeout_secs.clamp(5, 300);
+            let wrapped_cmd = format!(
+                "if command -v timeout >/dev/null 2>&1; then exec timeout -k 2 {secs} sh -c {}; else exec sh -c {}; fi",
+                shell_quote_single(command),
+                shell_quote_single(command),
+            );
+            if let Err(e) = ch.exec(true, wrapped_cmd).await {
                 if attempt == 0 {
                     last_err = Some(e.into());
                     self.evict(profile_id).await;
@@ -226,7 +235,10 @@ impl McpSshPool {
 
             if wait_res.is_err() {
                 let _ = ch.close().await;
-                bail!("Command timed out after {}s", timeout.as_secs());
+                bail!(
+                    "Command timed out after {}s (SSH channel closed; if remote 'timeout' is missing, the process may still be running)",
+                    timeout.as_secs()
+                );
             }
 
             return Ok(McpExecOutput {
@@ -241,15 +253,78 @@ impl McpSshPool {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("SSH execution failed")))
     }
 
+    async fn resolve_and_check_path(
+        sftp: &SftpSession,
+        raw_path: &str,
+        perms: &McpPermissions,
+        allow_missing_leaf: bool,
+    ) -> Result<String> {
+        let trimmed = raw_path.trim();
+        let target = if trimmed.is_empty() { "." } else { trimmed };
+        if target.contains('\0') || target.contains('\\') {
+            bail!("Invalid path characters: {raw_path}");
+        }
+        if target != "." && !perms.allowed_paths.is_empty() && !target.starts_with('/') {
+            bail!("Permission denied: relative path not permitted when allowed_paths is set: {raw_path}");
+        }
+
+        let canonical = match sftp.canonicalize(target).await {
+            Ok(c) => c,
+            Err(e) if allow_missing_leaf && target.starts_with('/') => {
+                let mut missing = Vec::new();
+                let mut cur = target.trim_end_matches('/').to_owned();
+                let mut found: Option<String> = None;
+                for _ in 0..32 {
+                    if cur.is_empty() || cur == "/" {
+                        if let Ok(root) = sftp.canonicalize("/").await {
+                            found = Some(root);
+                        }
+                        break;
+                    }
+                    let Some((parent, leaf)) = cur.rsplit_once('/') else {
+                        break;
+                    };
+                    if leaf == ".." || leaf == "." || leaf.is_empty() {
+                        bail!("Invalid path segment in: {raw_path}");
+                    }
+                    missing.push(leaf.to_owned());
+                    let next = if parent.is_empty() { "/" } else { parent };
+                    if let Ok(canon_parent) = sftp.canonicalize(next).await {
+                        found = Some(canon_parent);
+                        break;
+                    }
+                    cur = next.to_owned();
+                }
+                let Some(mut resolved) = found else {
+                    return Err(e.into());
+                };
+                for seg in missing.into_iter().rev() {
+                    resolved = join_remote_path(&resolved, &seg);
+                }
+                resolved
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        if !perms.is_path_allowed(&canonical) {
+            bail!("Permission denied: canonical path outside allowed_paths: {canonical}");
+        }
+        Ok(canonical)
+    }
+
     pub async fn sftp_list(
         &self,
         profile_id: Uuid,
         params: &ConnectionParams,
         path: &str,
+        perms: &McpPermissions,
     ) -> Result<(String, Vec<RemoteEntry>)> {
         let sftp = self.open_sftp(profile_id, params).await?;
-        let target = if path.trim().is_empty() { "." } else { path };
-        let res = list_remote_dir(&sftp, target).await;
+        let res = async {
+            let resolved = Self::resolve_and_check_path(&sftp, path, perms, false).await?;
+            list_remote_dir(&sftp, &resolved).await
+        }
+        .await;
         let _ = sftp.close().await;
         res
     }
@@ -259,20 +334,25 @@ impl McpSshPool {
         profile_id: Uuid,
         params: &ConnectionParams,
         path: &str,
+        perms: &McpPermissions,
     ) -> Result<SftpStatInfo> {
         let sftp = self.open_sftp(profile_id, params).await?;
-        let meta = sftp.metadata(path).await;
+        let res = async {
+            let resolved = Self::resolve_and_check_path(&sftp, path, perms, false).await?;
+            let m = sftp.symlink_metadata(&resolved).await?;
+            Ok::<SftpStatInfo, anyhow::Error>(SftpStatInfo {
+                path: resolved,
+                is_dir: m.is_dir(),
+                is_file: !m.is_dir() && !m.is_symlink(),
+                is_symlink: m.is_symlink(),
+                size: m.len(),
+                permissions: m.permissions,
+                mtime: m.mtime,
+            })
+        }
+        .await;
         let _ = sftp.close().await;
-        let m = meta?;
-        Ok(SftpStatInfo {
-            path: path.to_owned(),
-            is_dir: m.is_dir(),
-            is_file: !m.is_dir() && !m.is_symlink(),
-            is_symlink: m.is_symlink(),
-            size: m.len(),
-            permissions: m.permissions,
-            mtime: m.mtime,
-        })
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -281,6 +361,7 @@ impl McpSshPool {
         profile_id: Uuid,
         params: &ConnectionParams,
         path: &str,
+        perms: &McpPermissions,
         offset_lines: Option<usize>,
         limit_lines: Option<usize>,
         max_bytes: Option<usize>,
@@ -290,8 +371,9 @@ impl McpSshPool {
             .unwrap_or(512 * 1024)
             .clamp(1024, MAX_SFTP_READ_BYTES);
         let res = async {
-            let total_bytes = sftp.metadata(path).await.map(|m| m.len()).unwrap_or(0);
-            let mut file = sftp.open(path).await?;
+            let resolved = Self::resolve_and_check_path(&sftp, path, perms, false).await?;
+            let total_bytes = sftp.metadata(&resolved).await.map(|m| m.len()).unwrap_or(0);
+            let mut file = sftp.open(&resolved).await?;
             let mut bytes = Vec::with_capacity((total_bytes as usize).min(cap));
             let mut chunk = vec![0u8; 32 * 1024];
             let mut byte_truncated = false;
@@ -322,11 +404,11 @@ impl McpSshPool {
                 let total_lines = all_lines.len();
                 let start = offset_lines.unwrap_or(1).saturating_sub(1).min(total_lines);
                 let count = limit_lines.unwrap_or(total_lines.saturating_sub(start));
-                let end = (start + count).min(total_lines);
+                let end = start.saturating_add(count).min(total_lines);
                 let sliced = all_lines[start..end].join("\n");
                 let returned_bytes = sliced.len();
                 Ok(SftpReadOutput {
-                    path: path.to_owned(),
+                    path: resolved,
                     content: sliced,
                     total_bytes,
                     returned_bytes,
@@ -337,7 +419,7 @@ impl McpSshPool {
             } else {
                 let returned_bytes = full_text.len();
                 Ok(SftpReadOutput {
-                    path: path.to_owned(),
+                    path: resolved,
                     content: full_text,
                     total_bytes,
                     returned_bytes,
@@ -357,24 +439,28 @@ impl McpSshPool {
         profile_id: Uuid,
         params: &ConnectionParams,
         path: &str,
+        perms: &McpPermissions,
         content: &str,
         create_dirs: bool,
     ) -> Result<usize> {
         let sftp = self.open_sftp(profile_id, params).await?;
         let res = async {
+            let resolved = Self::resolve_and_check_path(&sftp, path, perms, true).await?;
             if create_dirs
-                && let Some((parent, _)) = path.rsplit_once('/')
+                && let Some((parent, _)) = resolved.rsplit_once('/')
                 && !parent.is_empty()
             {
                 let mut cur = String::new();
                 for seg in parent.split('/').filter(|s| !s.is_empty()) {
                     cur.push('/');
                     cur.push_str(seg);
-                    let _ = sftp.create_dir(&cur).await;
+                    if perms.is_path_allowed(&cur) {
+                        let _ = sftp.create_dir(&cur).await;
+                    }
                 }
             }
             let bytes = content.as_bytes();
-            let mut file = sftp.create(path).await?;
+            let mut file = sftp.create(&resolved).await?;
             file.write_all(bytes).await?;
             file.flush().await?;
             file.shutdown().await?;
@@ -390,28 +476,41 @@ impl McpSshPool {
         profile_id: Uuid,
         params: &ConnectionParams,
         path: &str,
+        perms: &McpPermissions,
     ) -> Result<()> {
         let sftp = self.open_sftp(profile_id, params).await?;
-        let mut cur = String::new();
-        let mut last_err = None;
-        for seg in path.split('/').filter(|s| !s.is_empty()) {
-            cur.push('/');
-            cur.push_str(seg);
-            if let Err(e) = sftp.create_dir(&cur).await {
-                last_err = Some(e);
+        let res = async {
+            let resolved = Self::resolve_and_check_path(&sftp, path, perms, true).await?;
+            let mut cur = String::new();
+            let mut last_err = None;
+            for seg in resolved.split('/').filter(|s| !s.is_empty()) {
+                cur.push('/');
+                cur.push_str(seg);
+                if !perms.is_path_allowed(&cur) {
+                    continue;
+                }
+                if let Err(e) = sftp.create_dir(&cur).await {
+                    last_err = Some(e);
+                } else {
+                    last_err = None;
+                }
+            }
+            let exists = sftp
+                .metadata(&resolved)
+                .await
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            if exists {
+                Ok(())
+            } else if let Some(e) = last_err {
+                Err(e.into())
             } else {
-                last_err = None;
+                bail!("Failed to create directory: {resolved}")
             }
         }
-        let exists = sftp.metadata(path).await.map(|m| m.is_dir()).unwrap_or(false);
+        .await;
         let _ = sftp.close().await;
-        if exists {
-            Ok(())
-        } else if let Some(e) = last_err {
-            Err(e.into())
-        } else {
-            bail!("Failed to create directory: {path}")
-        }
+        res
     }
 
     pub async fn sftp_delete(
@@ -419,19 +518,26 @@ impl McpSshPool {
         profile_id: Uuid,
         params: &ConnectionParams,
         path: &str,
+        perms: &McpPermissions,
         recursive: bool,
     ) -> Result<()> {
         let sftp = self.open_sftp(profile_id, params).await?;
         let res = async {
-            let meta = sftp.metadata(path).await?;
-            if meta.is_dir() {
+            let resolved = Self::resolve_and_check_path(&sftp, path, perms, true).await?;
+            if resolved == "/" {
+                bail!("Refusing to delete filesystem root '/'");
+            }
+            let meta = sftp.symlink_metadata(&resolved).await?;
+            if meta.is_symlink() {
+                sftp.remove_file(&resolved).await?;
+            } else if meta.is_dir() {
                 if recursive {
-                    remove_dir_recursive(&sftp, path, 0).await?;
+                    remove_dir_recursive(&sftp, &resolved, 0).await?;
                 } else {
-                    sftp.remove_dir(path).await?;
+                    sftp.remove_dir(&resolved).await?;
                 }
             } else {
-                sftp.remove_file(path).await?;
+                sftp.remove_file(&resolved).await?;
             }
             Ok::<(), anyhow::Error>(())
         }

@@ -71,6 +71,12 @@ enum InAppFileDrag {
     },
 }
 
+enum DirtyConfirmAction {
+    CloseTab(Uuid),
+    ReconnectTab(Uuid),
+    ExitApp,
+}
+
 struct ActiveSession {
     tab_id: Uuid,
     profile_id: Uuid,
@@ -96,7 +102,12 @@ struct ActiveSession {
 }
 
 impl ActiveSession {
-    fn poll_events(&mut self, ctx: &egui::Context, temp_cache: &mut TempCache) {
+    fn poll_events(
+        &mut self,
+        ctx: &egui::Context,
+        temp_cache: &mut TempCache,
+        host_key_queue: &mut Vec<(Uuid, crate::ssh::HostKeyPrompt)>,
+    ) {
         while let Ok(ev) = self.handle.event_rx.try_recv() {
             match ev {
                 SessionEvent::Connected { home_dir } => {
@@ -190,9 +201,16 @@ impl ActiveSession {
                     self.editor_state.on_file_saved(&remote_path);
                     self.sftp_state.last_notice = Some(format!("Сохранено: {remote_path}"));
                 }
-                SessionEvent::EditorError(err) => {
-                    self.editor_state.on_editor_error(err.clone());
-                    self.sftp_state.last_error = Some(err);
+                SessionEvent::EditorError {
+                    remote_path,
+                    message,
+                } => {
+                    self.editor_state
+                        .on_editor_error(remote_path.as_deref(), message.clone());
+                    self.sftp_state.last_error = Some(message);
+                }
+                SessionEvent::VerifyHostKey(prompt) => {
+                    host_key_queue.push((self.tab_id, prompt));
                 }
                 SessionEvent::PreviewProgress {
                     remote_path,
@@ -213,6 +231,8 @@ impl ActiveSession {
                         .find(|t| t.remote_path == remote_path)
                     {
                         temp_cache.record_cached(
+                            self.profile_id,
+                            &remote_path,
                             &tab.name,
                             tab.size,
                             tab.mtime,
@@ -287,7 +307,7 @@ impl ProfileFormState {
 }
 
 pub struct RctApp {
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
     store: ProfileStore,
     store_error: Option<String>,
     settings: AppSettings,
@@ -309,6 +329,8 @@ pub struct RctApp {
     focus_profile_search: bool,
     profile_form: Option<ProfileFormState>,
     delete_profile_confirm: Option<(Uuid, String)>,
+    confirm_dirty_action: Option<DirtyConfirmAction>,
+    pending_host_keys: Vec<(Uuid, crate::ssh::HostKeyPrompt)>,
     banner_notice: Option<String>,
     pending_outbound_drag: Option<(Uuid, OutboundDragRequest)>,
     in_app_drag: Option<InAppFileDrag>,
@@ -319,6 +341,8 @@ pub struct RctApp {
     hwnd_attached: bool,
     hidden_in_tray: bool,
     allow_real_exit: bool,
+    tray_anim: Option<TrayAnim>,
+    did_shutdown: bool,
 
     // Smooth transition animations & cached status clock
     last_active_view: ActiveView,
@@ -333,6 +357,91 @@ pub struct RctApp {
     bench_frame_ms: Vec<f64>,
     bench_cpu_ms: Vec<f64>,
     bench_started_at: Option<Instant>,
+}
+
+enum TrayAnim {
+    Hiding {
+        started: Instant,
+        was_maximized: bool,
+    },
+    Showing {
+        started: Instant,
+    },
+}
+
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn paint_genie_to_tray(ctx: &egui::Context, full: Rect, eased: f32, is_showing: bool) {
+    let anchor = Pos2::new(full.max.x - 36.0, full.max.y + 8.0);
+    let mini = Rect::from_center_size(
+        Pos2::new(anchor.x - 16.0, anchor.y - 12.0),
+        Vec2::new(56.0, 34.0),
+    );
+    let progress = if is_showing { 1.0 - eased } else { eased };
+
+    let cur_min_x = lerp_f32(full.min.x, mini.min.x, progress);
+    let cur_min_y = lerp_f32(full.min.y, mini.min.y, progress);
+    let cur_max_x = lerp_f32(full.max.x, mini.max.x, progress);
+    let cur_max_y = lerp_f32(full.max.y, mini.max.y, progress);
+    let ghost = Rect::from_min_max(Pos2::new(cur_min_x, cur_min_y), Pos2::new(cur_max_x, cur_max_y));
+
+    let p = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("rct_genie_tray_anim"),
+    ));
+
+    // Soft curved genie suction ribbon pulling the window toward the bottom-right tray
+    let mut ribbon = egui::Mesh::default();
+    let accent = theme::accent_blue_hover();
+    let ribbon_top_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (42.0 * (1.0 - progress * 0.4)) as u8);
+    let ribbon_bot_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (110.0 * (0.35 + 0.65 * progress)) as u8);
+    let steps = 16usize;
+    for i in 0..=steps {
+        let s = (i as f32) / (steps as f32);
+        // S-curve pinch toward bottom-right tray icon
+        let curve = s * s * (3.0 - 2.0 * s);
+        let lx = lerp_f32(ghost.min.x, anchor.x - 10.0, curve);
+        let rx = lerp_f32(ghost.max.x, anchor.x + 10.0, curve);
+        let y = lerp_f32(ghost.min.y, anchor.y, s);
+        let col = Color32::from_rgba_unmultiplied(
+            lerp_f32(ribbon_top_col.r() as f32, ribbon_bot_col.r() as f32, s) as u8,
+            lerp_f32(ribbon_top_col.g() as f32, ribbon_bot_col.g() as f32, s) as u8,
+            lerp_f32(ribbon_top_col.b() as f32, ribbon_bot_col.b() as f32, s) as u8,
+            lerp_f32(ribbon_top_col.a() as f32, ribbon_bot_col.a() as f32, s) as u8,
+        );
+        ribbon.colored_vertex(Pos2::new(lx, y), col);
+        ribbon.colored_vertex(Pos2::new(rx, y), col);
+    }
+    for i in 0..steps as u32 {
+        let a = i * 2;
+        ribbon.add_triangle(a, a + 1, a + 2);
+        ribbon.add_triangle(a + 1, a + 3, a + 2);
+    }
+    p.add(egui::Shape::mesh(ribbon));
+
+    // Crisp shrinking/expanding rounded glass frame
+    let bg = theme::bg_surface();
+    let frame_a = if is_showing {
+        ((1.0 - eased) * 145.0) as u8
+    } else {
+        (progress * 175.0) as u8
+    };
+    p.rect_filled(
+        ghost,
+        CornerRadius::same((6.0 + progress * 10.0) as u8),
+        Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), frame_a),
+    );
+    p.rect_stroke(
+        ghost,
+        CornerRadius::same((6.0 + progress * 10.0) as u8),
+        Stroke::new(
+            1.8,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 220),
+        ),
+        egui::StrokeKind::Inside,
+    );
 }
 
 fn ease_out_cubic(started: Instant, duration_secs: f32) -> f32 {
@@ -385,12 +494,12 @@ impl RctApp {
 
         let (store, store_error) = match ProfileStore::open_default() {
             Ok(s) => (s, None),
-            Err(e) => {
-                let fallback_dir = std::env::temp_dir().join("rct-rust-fallback");
-                let s = ProfileStore::open_in_dir(&fallback_dir)
-                    .expect("failed to open fallback profile store");
-                (s, Some(format!("Ошибка открытия хранилища профилей: {e}")))
-            }
+            Err(e) => (
+                ProfileStore::open_readonly_empty(),
+                Some(format!(
+                    "Ошибка открытия хранилища профилей (режим только чтение): {e}"
+                )),
+            ),
         };
 
         let settings = store
@@ -414,8 +523,11 @@ impl RctApp {
             .data_dir()
             .map(PathBuf::from)
             .unwrap_or_else(ProfileStore::default_data_dir);
-        let mcp_config = McpConfig::load_from_dir(&data_dir);
-        let mcp_ui_state = McpUiState::new(mcp_config.port);
+        let (mcp_config, mcp_warn) = McpConfig::load_from_dir_checked(&data_dir);
+        let mut mcp_ui_state = McpUiState::new(mcp_config.port);
+        if let Some(w) = mcp_warn {
+            mcp_ui_state.error = Some(w);
+        }
         let mcp_state = Arc::new(McpRuntimeState::new(
             data_dir,
             mcp_config.clone(),
@@ -439,7 +551,7 @@ impl RctApp {
             .unwrap_or(now);
 
         let mut app = Self {
-            runtime,
+            runtime: Some(runtime),
             store,
             store_error,
             settings,
@@ -461,6 +573,8 @@ impl RctApp {
             focus_profile_search: false,
             profile_form: initial_form,
             delete_profile_confirm: None,
+            confirm_dirty_action: None,
+            pending_host_keys: Vec::new(),
             banner_notice: None,
             pending_outbound_drag: None,
             in_app_drag: None,
@@ -469,6 +583,8 @@ impl RctApp {
             hwnd_attached: false,
             hidden_in_tray: false,
             allow_real_exit: bench_fps,
+            tray_anim: None,
+            did_shutdown: false,
             last_active_view: ActiveView::Profiles,
             view_anim_at: past_anim,
             cached_clock: (now, clock_str),
@@ -487,10 +603,64 @@ impl RctApp {
         app
     }
 
+    fn rt(&self) -> &tokio::runtime::Runtime {
+        self.runtime.as_ref().expect("tokio runtime active")
+    }
+
+    fn has_any_dirty_editor(&self) -> bool {
+        self.sessions
+            .iter()
+            .any(|s| s.editor_state.tabs.iter().any(|t| t.is_dirty()))
+    }
+
+    fn session_has_dirty_editor(&self, tab_id: Uuid) -> bool {
+        self.sessions
+            .iter()
+            .find(|s| s.tab_id == tab_id)
+            .is_some_and(|s| s.editor_state.tabs.iter().any(|t| t.is_dirty()))
+    }
+
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        if !self.tray.is_active() {
+            self.allow_real_exit = true;
+            self.shutdown_fast();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if self.hidden_in_tray || matches!(self.tray_anim, Some(TrayAnim::Hiding { .. })) {
+            return;
+        }
+        let egui_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let was_maximized = self.tray.capture_window_state(egui_max);
+        self.tray_anim = Some(TrayAnim::Hiding {
+            started: Instant::now(),
+            was_maximized,
+        });
+        ctx.request_repaint();
+    }
+
+    fn shutdown_fast(&mut self) {
+        if self.did_shutdown {
+            return;
+        }
+        self.did_shutdown = true;
         self.hidden_in_tray = true;
+        self.tray_anim = None;
+        // Hide window and tray icon IMMEDIATELY (<1 ms) so exit never hangs in dark background
         self.tray.hide_main_window();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        self.tray.shutdown();
+        if let Some(srv) = self.mcp_server.take() {
+            srv.stop();
+        }
+        for sess in &mut self.sessions {
+            sess.media_state.release_all();
+            sess.disconnect();
+        }
+        self.sessions.clear();
+        self.temp_cache.cleanup_now();
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_background();
+        }
     }
 
     fn start_update_check(&mut self, ctx: egui::Context) {
@@ -525,9 +695,14 @@ impl RctApp {
             self.update_state = UpdateUiState::Error("No compatible asset in release".to_owned());
             return;
         };
+        let Some(sums_url) = release.sha256sums_url.clone() else {
+            self.update_state = UpdateUiState::Error(
+                "В релизе отсутствует файл проверки целостности; обновление отменено".to_owned(),
+            );
+            return;
+        };
         let url = url.to_owned();
         let name = name.to_owned();
-        let sums_url = release.sha256sums_url.clone();
         let dest = std::env::temp_dir().join(format!("rct_update_{}_{name}", std::process::id()));
         self.update_state = UpdateUiState::Downloading {
             release: release.clone(),
@@ -542,17 +717,13 @@ impl RctApp {
             });
             match res {
                 Ok(()) => {
-                    if let Some(ref su) = sums_url
-                        && let Err(e) = updater::verify_asset_sha256(su, &name, &dest)
-                    {
+                    if let Err(e) = updater::verify_asset_sha256(&sums_url, &name, &dest) {
                         let _ = std::fs::remove_file(&dest);
                         let _ = tx.send(UpdateEvent::DownloadError(e.to_string()));
                         ctx.request_repaint();
                         return;
                     }
-                    let _ = tx.send(UpdateEvent::DownloadReady {
-                        path: dest,
-                    });
+                    let _ = tx.send(UpdateEvent::DownloadReady { path: dest });
                 }
                 Err(e) => {
                     let _ = tx.send(UpdateEvent::DownloadError(e.to_string()));
@@ -593,6 +764,8 @@ impl RctApp {
                     }
                     match updater::apply_update_and_relaunch(&self.install_mode, &path) {
                         Ok(()) => {
+                            self.allow_real_exit = true;
+                            self.shutdown_fast();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         Err(e) => {
@@ -633,9 +806,10 @@ impl RctApp {
             port: profile.port,
             username: profile.username.clone(),
             password,
+            known_hosts_dir: self.store.data_dir().map(PathBuf::from),
         };
         let tab_id = Uuid::new_v4();
-        let handle = SessionHandle::spawn(&self.runtime, params, ctx.clone());
+        let handle = SessionHandle::spawn(self.rt(), params, ctx.clone());
         let subtitle = format!("{}@{}", profile.username, profile.host);
         let session = ActiveSession {
             tab_id,
@@ -680,6 +854,7 @@ impl RctApp {
     }
 
     fn close_tab(&mut self, tab_id: Uuid) {
+        self.pending_host_keys.retain(|(t, _)| *t != tab_id);
         if let Some(pos) = self.sessions.iter().position(|s| s.tab_id == tab_id) {
             self.sessions[pos].media_state.release_all();
             self.sessions[pos].disconnect();
@@ -1368,7 +1543,11 @@ impl RctApp {
             });
 
         if let Some(id) = close_req {
-            self.close_tab(id);
+            if self.session_has_dirty_editor(id) {
+                self.confirm_dirty_action = Some(DirtyConfirmAction::CloseTab(id));
+            } else {
+                self.close_tab(id);
+            }
         }
     }
 
@@ -1779,10 +1958,13 @@ impl RctApp {
                             self.show_settings_modal = true;
                         }
                         if ui
-                            .add(theme::primary_button_sized(
-                                lang.t("+ Новый профиль", "+ New profile"),
-                                Vec2::new(136.0, 30.0),
-                            ))
+                            .add_enabled(
+                                !self.store.is_readonly(),
+                                theme::primary_button_sized(
+                                    lang.t("+ Новый профиль", "+ New profile"),
+                                    Vec2::new(136.0, 30.0),
+                                ),
+                            )
                             .clicked()
                         {
                             self.profile_form = Some(ProfileFormState::new_empty());
@@ -1947,25 +2129,6 @@ impl RctApp {
                                                         .strong()
                                                         .color(theme::text_primary()),
                                                 );
-                                                egui::Frame::new()
-                                                    .fill(Color32::from_rgba_unmultiplied(
-                                                        16, 185, 129, 28,
-                                                    ))
-                                                    .stroke(Stroke::new(
-                                                        1.0,
-                                                        Color32::from_rgba_unmultiplied(
-                                                            16, 185, 129, 85,
-                                                        ),
-                                                    ))
-                                                    .corner_radius(CornerRadius::same(4))
-                                                    .inner_margin(egui::Margin::symmetric(5, 1))
-                                                    .show(ui, |ui| {
-                                                        ui.label(
-                                                            egui::RichText::new("AES-256")
-                                                                .size(10.0)
-                                                                .color(theme::accent_emerald()),
-                                                        );
-                                                    });
                                             });
                                             ui.label(
                                                 egui::RichText::new(profile.endpoint_label())
@@ -2054,6 +2217,8 @@ impl RctApp {
         let mut open_settings_req = false;
         let outer_modal_open = self.profile_form.is_some()
             || self.delete_profile_confirm.is_some()
+            || self.confirm_dirty_action.is_some()
+            || !self.pending_host_keys.is_empty()
             || self.show_settings_modal;
         let settings_snapshot = self.settings.clone();
 
@@ -2141,10 +2306,6 @@ impl RctApp {
                     || sess.sftp_state.has_open_modal()
                     || sess.editor_state.has_open_modal()
                     || sess.local_fs_state.has_open_modal();
-
-                // Register main session card edges for subtle New Year snow caps
-                self.snow.register_surface(left_rect, 101);
-                self.snow.register_surface(right_rect, 202);
 
                 let in_app_drag_active = matches!(
                     self.in_app_drag,
@@ -2391,6 +2552,8 @@ impl RctApp {
                                 }
                                 SftpUiAction::OpenMediaPreview(entry, kind) => {
                                     let lookup = self.temp_cache.lookup_or_prepare(
+                                        sess.profile_id,
+                                        &entry.full_path,
                                         &entry.name,
                                         entry.size,
                                         entry.mtime,
@@ -2735,8 +2898,12 @@ impl RctApp {
             self.show_settings_modal = true;
         }
         if reconnect_req {
-            let ctx = ui.ctx().clone();
-            self.reconnect_tab(tab_id, &ctx);
+            if self.session_has_dirty_editor(tab_id) {
+                self.confirm_dirty_action = Some(DirtyConfirmAction::ReconnectTab(tab_id));
+            } else {
+                let ctx = ui.ctx().clone();
+                self.reconnect_tab(tab_id, &ctx);
+            }
         }
         if let Some(pid) = edit_profile_req {
             self.open_edit_profile(pid);
@@ -2878,8 +3045,8 @@ impl RctApp {
                     .checkbox(
                         &mut self.settings.blur_backdrop,
                         egui::RichText::new(lang.t(
-                            "Размытие фона при загрузке (эффект блюра)",
-                            "Blur backdrop while loading",
+                            "Размытие фона при загрузке",
+                            "Background blur while loading",
                         ))
                         .size(12.5)
                         .color(theme::text_primary()),
@@ -2892,8 +3059,8 @@ impl RctApp {
                     .checkbox(
                         &mut self.settings.snow_effect,
                         egui::RichText::new(lang.t(
-                            "Эффект снега (новогодний)",
-                            "Snowfall effect (New Year)",
+                            "Анимация снега",
+                            "Snowfall animation",
                         ))
                         .size(12.5)
                         .color(theme::text_primary()),
@@ -2909,9 +3076,9 @@ impl RctApp {
 
                 // Updates Section
                 let mode_badge = if self.install_mode.is_installed() {
-                    lang.t("Установленная (stable)", "Installed (stable)")
+                    lang.t("Установленная", "Installed")
                 } else {
-                    "Portable"
+                    lang.t("Переносимая", "Portable")
                 };
                 ui.horizontal(|ui| {
                     ui.label(
@@ -3023,7 +3190,7 @@ impl RctApp {
                     ui.separator();
                     ui.add_space(8.0);
                     ui.label(
-                        egui::RichText::new(lang.t("Хранилище данных (AES-256-GCM + DPAPI):", "Data directory (AES-256-GCM + DPAPI):"))
+                        egui::RichText::new(lang.t("Каталог данных:", "Data directory:"))
                             .size(11.5)
                             .color(theme::text_muted()),
                     );
@@ -3125,8 +3292,8 @@ impl RctApp {
                                     )
                                 } else {
                                     lang.t(
-                                        "Portable .exe заменится бесшовно",
-                                        "Portable .exe will replace itself seamlessly",
+                                        "Исполняемый файл обновится автоматически",
+                                        "The executable will be updated automatically",
                                     )
                                 };
                                 ui.label(
@@ -3231,11 +3398,9 @@ impl RctApp {
                 };
                 ui.heading(egui::RichText::new(title).size(19.0).strong());
                 ui.label(
-                    egui::RichText::new(
-                        "Данные сохраняются локально; пароль шифруется AES-256-GCM + Windows DPAPI.",
-                    )
-                    .size(11.5)
-                    .color(theme::text_muted()),
+                    egui::RichText::new("Данные подключения сохраняются локально.")
+                        .size(11.5)
+                        .color(theme::text_muted()),
                 );
                 ui.add_space(12.0);
 
@@ -3441,6 +3606,179 @@ impl RctApp {
             self.delete_profile_confirm = Some((id, name));
         }
     }
+
+    fn show_dirty_confirm_modal(&mut self, ui: &mut egui::Ui) {
+        let Some(action) = self.confirm_dirty_action.take() else {
+            return;
+        };
+        let lang = self.settings.language;
+        let mut keep_open = true;
+        let mut proceed = false;
+        let modal = egui::Modal::new(egui::Id::unique("rct_dirty_confirm_modal"))
+            .backdrop_color(theme::palette().modal_backdrop)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::bg_surface())
+                    .stroke(Stroke::new(1.2, theme::accent_amber()))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(20)),
+            )
+            .show(ui.ctx(), |ui| {
+                ui.set_min_width(360.0);
+                ui.heading(
+                    egui::RichText::new(lang.t("Несохранённые изменения", "Unsaved Changes"))
+                        .size(17.0)
+                        .strong()
+                        .color(theme::palette().text_strong),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(lang.t(
+                        "В открытом редакторе есть несохранённые файлы. Продолжить без сохранения?",
+                        "There are unsaved files in the editor. Continue without saving?",
+                    ))
+                    .size(12.5)
+                    .color(theme::text_primary()),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(theme::regular_button(lang.t("Отмена", "Cancel")))
+                        .clicked()
+                    {
+                        keep_open = false;
+                    }
+                    if ui
+                        .add(theme::danger_button(lang.t(
+                            "Закрыть без сохранения",
+                            "Discard & continue",
+                        )))
+                        .clicked()
+                    {
+                        proceed = true;
+                        keep_open = false;
+                    }
+                });
+            });
+        if proceed {
+            let ctx = ui.ctx().clone();
+            match action {
+                DirtyConfirmAction::CloseTab(id) => self.close_tab(id),
+                DirtyConfirmAction::ReconnectTab(id) => self.reconnect_tab(id, &ctx),
+                DirtyConfirmAction::ExitApp => {
+                    self.allow_real_exit = true;
+                    self.shutdown_fast();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        } else if keep_open && !modal.should_close() {
+            self.confirm_dirty_action = Some(action);
+        }
+    }
+
+    fn show_host_key_modal(&mut self, ui: &mut egui::Ui) {
+        if self.pending_host_keys.is_empty() {
+            return;
+        }
+        let lang = self.settings.language;
+        let (tab_id, prompt) = self.pending_host_keys.remove(0);
+        let mut decision: Option<bool> = None;
+
+        egui::Modal::new(egui::Id::unique("rct_host_key_modal"))
+            .backdrop_color(theme::palette().modal_backdrop)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::bg_surface())
+                    .stroke(Stroke::new(1.5, theme::accent_amber()))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(22)),
+            )
+            .show(ui.ctx(), |ui| {
+                ui.set_width(470.0);
+                ui.heading(
+                    egui::RichText::new(lang.t(
+                        "Проверка ключа SSH-сервера",
+                        "Verify SSH Host Key",
+                    ))
+                    .size(17.5)
+                    .strong()
+                    .color(theme::palette().text_strong),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(lang.t(
+                        "Первый вход на этот сервер. Сверьте отпечаток ключа перед подключением:",
+                        "First time connecting to this host. Verify the fingerprint before continuing:",
+                    ))
+                    .size(12.0)
+                    .color(theme::text_muted()),
+                );
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(theme::bg_terminal())
+                    .stroke(Stroke::new(1.0, theme::border_subtle()))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(444.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}: {}",
+                                lang.t("Сервер", "Host"),
+                                prompt.host_port
+                            ))
+                            .monospace()
+                            .size(12.0)
+                            .color(theme::text_primary()),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}: {}",
+                                lang.t("Алгоритм", "Algorithm"),
+                                prompt.algorithm
+                            ))
+                            .monospace()
+                            .size(12.0)
+                            .color(theme::text_muted()),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}: {}",
+                                lang.t("Отпечаток", "Fingerprint"),
+                                prompt.fingerprint
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(theme::accent_amber()),
+                        );
+                    });
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(theme::primary_button(lang.t(
+                            "Доверять и подключиться",
+                            "Trust & connect",
+                        )))
+                        .clicked()
+                    {
+                        decision = Some(true);
+                    }
+                    if ui
+                        .add(theme::regular_button(lang.t("Отмена", "Cancel")))
+                        .clicked()
+                    {
+                        decision = Some(false);
+                    }
+                });
+            });
+
+        if let Some(accepted) = decision {
+            let _ = prompt.reply_tx.send(accepted);
+        } else {
+            self.pending_host_keys.insert(0, (tab_id, prompt));
+        }
+    }
 }
 
 fn format_speed(bps: f64) -> String {
@@ -3547,29 +3885,58 @@ impl eframe::App for RctApp {
             }
         }
 
+        // Keep tray menu synced with MCP server state
+        self.tray
+            .set_mcp_running(self.mcp_state.status_snapshot().running);
+
         // Poll native Windows system tray menu actions
         for cmd in self.tray.poll_commands() {
             match cmd {
                 crate::tray::TrayCommand::ShowWindow => {
                     self.hidden_in_tray = false;
+                    self.tray_anim = Some(TrayAnim::Showing {
+                        started: Instant::now(),
+                    });
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    if self.tray.was_maximized() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
+                }
+                crate::tray::TrayCommand::StopMcp => {
+                    if let Some(srv) = self.mcp_server.take() {
+                        srv.stop();
+                    }
+                    self.mcp_config.enabled = false;
+                    self.save_mcp_config();
+                    self.tray.set_mcp_running(false);
                 }
                 crate::tray::TrayCommand::ExitApp => {
-                    self.allow_real_exit = true;
-                    self.hidden_in_tray = false;
-                    self.tray.shutdown();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    return;
+                    if self.has_any_dirty_editor() {
+                        self.hidden_in_tray = false;
+                        self.tray.restore_main_window();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        self.confirm_dirty_action = Some(DirtyConfirmAction::ExitApp);
+                        ctx.request_repaint();
+                    } else {
+                        self.allow_real_exit = true;
+                        self.shutdown_fast();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        return;
+                    }
                 }
             }
         }
 
-        // Intercept Alt+F4 / OS close: ALWAYS minimize to tray unless Exit clicked in tray menu
+        // Intercept Alt+F4 / OS close: minimize to tray only if tray icon is active
         if !self.bench_fps && ctx.input(|i| i.viewport().close_requested()) {
-            if self.allow_real_exit || self.tray.exit_requested() {
-                self.tray.shutdown();
+            if self.allow_real_exit || self.tray.exit_requested() || !self.tray.is_active() {
+                self.shutdown_fast();
+                return;
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.hide_to_tray(&ctx);
@@ -3577,14 +3944,22 @@ impl eframe::App for RctApp {
         }
 
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        let paused_hidden = self.hidden_in_tray || is_minimized;
+        let mut paused_hidden = self.hidden_in_tray || is_minimized;
+
+        // Auto-restore window from tray if an MCP agent is waiting for manual command approval!
+        if paused_hidden && self.mcp_state.has_pending_approval() {
+            self.hidden_in_tray = false;
+            self.tray.restore_main_window();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            paused_hidden = false;
+        }
 
         theme::enforce_theme(&ctx, self.settings.theme);
-        self.snow.begin_frame();
         Self::handle_frameless_resize(&ctx);
 
         for sess in &mut self.sessions {
-            sess.poll_events(&ctx, &mut self.temp_cache);
+            sess.poll_events(&ctx, &mut self.temp_cache, &mut self.pending_host_keys);
         }
         self.poll_update_events(&ctx);
 
@@ -3593,11 +3968,23 @@ impl eframe::App for RctApp {
             return;
         }
 
-        // Global Ctrl+K shortcut -> jump to Profiles and focus search
+        // Global Ctrl+K shortcut -> jump to Profiles and focus search (leave Ctrl+K to SSH shell when active)
         let any_modal = self.profile_form.is_some()
             || self.delete_profile_confirm.is_some()
+            || self.confirm_dirty_action.is_some()
+            || !self.pending_host_keys.is_empty()
             || self.show_settings_modal;
+        let in_live_console = matches!(
+            self.active_view,
+            ActiveView::Session(tid)
+                if self.sessions.iter().any(|s| {
+                    s.tab_id == tid
+                        && s.left_tab == LeftPanelTab::Console
+                        && matches!(s.status, SessionStatus::Connected)
+                })
+        );
         if !any_modal
+            && !in_live_console
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
         {
             self.active_view = ActiveView::Profiles;
@@ -3621,12 +4008,58 @@ impl eframe::App for RctApp {
         }
         paint_transition_veil(&ctx, content_rect, self.view_anim_at, 0.18);
 
+        self.snow.paint(&ctx, self.settings.snow_effect, paused_hidden || self.tray_anim.is_some());
         self.show_profile_form_modal(ui);
         self.show_delete_profile_modal(ui);
+        self.show_dirty_confirm_modal(ui);
+        self.show_host_key_modal(ui);
         self.show_settings_modal_ui(ui);
         mcp_ui::show_mcp_approval_modal(ui, &self.mcp_state, self.settings.language);
         self.show_update_toast(&ctx);
-        self.snow.paint(&ctx, self.settings.snow_effect, paused_hidden);
+
+        // Drive macOS-style genie minimize/restore animation to & from the system tray
+        if let Some(anim) = self.tray_anim.as_ref() {
+            let full = ctx.content_rect();
+            match *anim {
+                TrayAnim::Hiding {
+                    started,
+                    was_maximized,
+                } => {
+                    let t = (started.elapsed().as_secs_f32() / 0.21).clamp(0.0, 1.0);
+                    let eased = t * t * (3.0 - 2.0 * t);
+                    let alpha = ((1.0 - eased) * 255.0).round() as u8;
+                    self.tray.set_window_alpha(alpha);
+                    if !was_maximized {
+                        self.tray
+                            .offset_window_from_saved((eased * 22.0) as i32, (eased * 32.0) as i32);
+                    }
+                    paint_genie_to_tray(&ctx, full, eased, false);
+                    if t >= 1.0 {
+                        self.tray_anim = None;
+                        self.hidden_in_tray = true;
+                        self.tray.hide_main_window();
+                        self.tray.restore_saved_position();
+                        self.tray.clear_window_layered();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    } else {
+                        ctx.request_repaint();
+                    }
+                }
+                TrayAnim::Showing { started } => {
+                    let t = (started.elapsed().as_secs_f32() / 0.17).clamp(0.0, 1.0);
+                    let eased = 1.0 - (1.0 - t).powi(3);
+                    let alpha = (eased * 255.0).round().clamp(1.0, 255.0) as u8;
+                    self.tray.set_window_alpha(alpha);
+                    paint_genie_to_tray(&ctx, full, eased, true);
+                    if t >= 1.0 {
+                        self.tray.clear_window_layered();
+                        self.tray_anim = None;
+                    } else {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
 
         // Crisp 1px outer frame border around the frameless window when not maximized
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -3737,7 +4170,7 @@ impl RctApp {
                 self.mcp_config.enabled = true;
                 self.save_mcp_config();
                 match McpServerHandle::start(
-                    &self.runtime,
+                    self.rt(),
                     Arc::clone(&self.mcp_state),
                     self.mcp_config.port,
                 ) {
@@ -3759,7 +4192,7 @@ impl RctApp {
                 self.mcp_config.port = port;
                 self.mcp_config.enabled = true;
                 self.save_mcp_config();
-                match McpServerHandle::start(&self.runtime, Arc::clone(&self.mcp_state), port) {
+                match McpServerHandle::start(self.rt(), Arc::clone(&self.mcp_state), port) {
                     Ok(h) => {
                         self.mcp_server = Some(h);
                         self.mcp_ui_state.error = None;
@@ -3772,6 +4205,12 @@ impl RctApp {
                 }
             }
         }
+    }
+}
+
+impl Drop for RctApp {
+    fn drop(&mut self) {
+        self.shutdown_fast();
     }
 }
 
@@ -3983,16 +4422,4 @@ fn draw_theme_preview_card(
     );
 
     resp.clicked()
-}
-
-impl Drop for RctApp {
-    fn drop(&mut self) {
-        if let Some(srv) = self.mcp_server.take() {
-            srv.stop();
-        }
-        for sess in &mut self.sessions {
-            sess.media_state.release_all();
-            sess.disconnect();
-        }
-    }
 }

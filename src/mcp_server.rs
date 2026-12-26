@@ -18,8 +18,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 const PROTOCOL_VERSION_DEFAULT: &str = "2025-03-26";
-const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_AUDIT_ENTRIES: usize = 200;
+const MAX_HTTP_HEADERS_BYTES: usize = 32 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_AUDIT_ENTRIES: usize = 1000;
 const APPROVAL_TIMEOUT_SECS: u64 = 60;
 const AGENT_IDLE_TTL_SECS: i64 = 15 * 60;
 
@@ -196,9 +197,7 @@ impl McpRuntimeState {
     }
 
     pub fn disconnect_agent(&self, session_id: &str) {
-        if !session_id.starts_with("stateless:")
-            && let Ok(mut rev) = self.revoked_sessions.lock()
-        {
+        if let Ok(mut rev) = self.revoked_sessions.lock() {
             rev.insert(session_id.to_owned());
         }
         if let Ok(mut agents) = self.agents.lock() {
@@ -214,9 +213,7 @@ impl McpRuntimeState {
         if let Ok(mut agents) = self.agents.lock() {
             if let Ok(mut rev) = self.revoked_sessions.lock() {
                 for sid in agents.keys() {
-                    if !sid.starts_with("stateless:") {
-                        rev.insert(sid.clone());
-                    }
+                    rev.insert(sid.clone());
                 }
             }
             agents.clear();
@@ -225,6 +222,20 @@ impl McpRuntimeState {
             sse.clear();
         }
         self.request_repaint();
+    }
+
+    pub fn has_pending_approval(&self) -> bool {
+        self.pending_approvals
+            .lock()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn key_last_used(&self, key_id: Uuid) -> Option<i64> {
+        self.config
+            .read()
+            .ok()
+            .and_then(|cfg| cfg.keys.iter().find(|k| k.id == key_id)?.last_used_at)
     }
 
     pub fn disconnect_all_for_key(&self, key_id: Uuid) {
@@ -295,6 +306,32 @@ impl McpRuntimeState {
     }
 
     fn push_audit(&self, entry: McpAuditEntry) {
+        // Persist audit trail as JSONL so restarts do not erase history.
+        let line = json!({
+            "id": entry.id,
+            "timestamp": entry.timestamp,
+            "agent_name": entry.agent_name,
+            "key_name": entry.key_name,
+            "tool": entry.tool,
+            "target": entry.target,
+            "status": match entry.status {
+                McpAuditStatus::Allowed => "allowed",
+                McpAuditStatus::Denied => "denied",
+                McpAuditStatus::Error => "error",
+            },
+            "detail": entry.detail,
+            "duration_ms": entry.duration_ms,
+        });
+        if let Ok(serialized) = serde_json::to_string(&line) {
+            let log_path = self.data_dir.join("mcp_audit.jsonl");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_path)
+            {
+                let _ = writeln!(f, "{serialized}");
+            }
+        }
         if let Ok(mut log) = self.audit_log.lock() {
             if log.len() >= MAX_AUDIT_ENTRIES {
                 log.pop_front();
@@ -486,14 +523,25 @@ impl McpRuntimeState {
             return Ok(p.clone());
         }
         let low = trimmed.to_lowercase();
-        if let Some(p) = store
+        let matches: Vec<&ServerProfile> = store
             .profiles()
             .iter()
-            .find(|p| p.name.trim().to_lowercase() == low)
-        {
-            return Ok(p.clone());
+            .filter(|p| p.name.trim().to_lowercase() == low)
+            .collect();
+        match matches.len() {
+            1 => Ok(matches[0].clone()),
+            0 => bail!("Profile not found: {trimmed}"),
+            _ => {
+                let ids: Vec<String> = matches
+                    .iter()
+                    .map(|p| format!("{} ({})", p.id, p.endpoint_label()))
+                    .collect();
+                bail!(
+                    "Ambiguous profile name '{trimmed}'. Specify UUID instead: {}",
+                    ids.join(", ")
+                )
+            }
         }
-        bail!("Profile not found: {trimmed}")
     }
 }
 
@@ -960,7 +1008,7 @@ async fn execute_tool(
         "ssh_exec" => {
             let prof_ref = args.get("profile").and_then(Value::as_str).unwrap_or("");
             let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
-            let target_label = format!("{prof_ref}: {}", truncate_for_audit(cmd, 60));
+            let target_label = format!("{prof_ref}: {}", truncate_for_audit(cmd, 512));
             if !perms.allow_ssh_exec {
                 state.record_audit(
                     agent_name,
@@ -1000,7 +1048,7 @@ async fn execute_tool(
                     agent_name,
                     &key.name,
                     tool,
-                    &format!("{}: {}", profile.name, truncate_for_audit(cmd, 60)),
+                    &format!("{}: {}", profile.name, truncate_for_audit(cmd, 512)),
                     McpAuditStatus::Denied,
                     &format!("blocked dangerous command: {reason}"),
                     start.elapsed().as_millis() as u64,
@@ -1010,8 +1058,13 @@ async fn execute_tool(
                 ));
             }
 
-            if perms.require_approval_for_exec || danger_reason.is_some() {
-                let reason = danger_reason.unwrap_or("Key requires manual confirmation for ssh_exec");
+            let path_scoped_exec = !perms.allowed_paths.is_empty();
+            if perms.require_approval_for_exec || danger_reason.is_some() || path_scoped_exec {
+                let reason = danger_reason.unwrap_or(if path_scoped_exec && !perms.require_approval_for_exec {
+                    "Key has SFTP allowed_paths set; shell commands require manual approval"
+                } else {
+                    "Key requires manual confirmation for ssh_exec"
+                });
                 match state
                     .wait_for_approval(agent_name, &key.name, &profile.name, cmd, reason)
                     .await
@@ -1022,7 +1075,7 @@ async fn execute_tool(
                             agent_name,
                             &key.name,
                             tool,
-                            &format!("{}: {}", profile.name, truncate_for_audit(cmd, 60)),
+                            &format!("{}: {}", profile.name, truncate_for_audit(cmd, 512)),
                             McpAuditStatus::Denied,
                             "rejected by user",
                             start.elapsed().as_millis() as u64,
@@ -1034,7 +1087,7 @@ async fn execute_tool(
                             agent_name,
                             &key.name,
                             tool,
-                            &format!("{}: {}", profile.name, truncate_for_audit(cmd, 60)),
+                            &format!("{}: {}", profile.name, truncate_for_audit(cmd, 512)),
                             McpAuditStatus::Denied,
                             e,
                             start.elapsed().as_millis() as u64,
@@ -1062,7 +1115,7 @@ async fn execute_tool(
                         agent_name,
                         &key.name,
                         tool,
-                        &format!("{}: {}", profile.name, truncate_for_audit(cmd, 60)),
+                        &format!("{}: {}", profile.name, truncate_for_audit(cmd, 512)),
                         McpAuditStatus::Allowed,
                         &format!("exit={}", out.exit_code),
                         start.elapsed().as_millis() as u64,
@@ -1074,7 +1127,7 @@ async fn execute_tool(
                         agent_name,
                         &key.name,
                         tool,
-                        &format!("{}: {}", profile.name, truncate_for_audit(cmd, 60)),
+                        &format!("{}: {}", profile.name, truncate_for_audit(cmd, 512)),
                         McpAuditStatus::Error,
                         &e.to_string(),
                         start.elapsed().as_millis() as u64,
@@ -1130,7 +1183,11 @@ async fn execute_tool(
                 }
             };
             match tool {
-                "sftp_list" => match state.ssh_pool.sftp_list(profile.id, &params, path).await {
+                "sftp_list" => match state
+                    .ssh_pool
+                    .sftp_list(profile.id, &params, path, perms)
+                    .await
+                {
                     Ok((resolved, entries)) => {
                         if !perms.is_path_allowed(&resolved) {
                             state.record_audit(
@@ -1184,7 +1241,11 @@ async fn execute_tool(
                         tool_text_err(format!("sftp_list failed: {e}"))
                     }
                 },
-                "sftp_stat" => match state.ssh_pool.sftp_stat(profile.id, &params, path).await {
+                "sftp_stat" => match state
+                    .ssh_pool
+                    .sftp_stat(profile.id, &params, path, perms)
+                    .await
+                {
                     Ok(info) => {
                         state.record_audit(
                             agent_name,
@@ -1225,7 +1286,15 @@ async fn execute_tool(
                         .map(|v| v as usize);
                     match state
                         .ssh_pool
-                        .sftp_read(profile.id, &params, path, offset_lines, limit_lines, max_bytes)
+                        .sftp_read(
+                            profile.id,
+                            &params,
+                            path,
+                            perms,
+                            offset_lines,
+                            limit_lines,
+                            max_bytes,
+                        )
                         .await
                     {
                         Ok(out) => {
@@ -1300,14 +1369,25 @@ async fn execute_tool(
                 }
             };
             if tool == "sftp_write" {
-                let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+                let Some(content) = args.get("content").and_then(Value::as_str) else {
+                    state.record_audit(
+                        agent_name,
+                        &key.name,
+                        tool,
+                        &target_label,
+                        McpAuditStatus::Error,
+                        "missing required 'content' string argument",
+                        start.elapsed().as_millis() as u64,
+                    );
+                    return tool_text_err("Missing required string parameter 'content'");
+                };
                 let create_dirs = args
                     .get("create_dirs")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 match state
                     .ssh_pool
-                    .sftp_write(profile.id, &params, path, content, create_dirs)
+                    .sftp_write(profile.id, &params, path, perms, content, create_dirs)
                     .await
                 {
                     Ok(written) => {
@@ -1336,7 +1416,11 @@ async fn execute_tool(
                     }
                 }
             } else {
-                match state.ssh_pool.sftp_mkdir(profile.id, &params, path).await {
+                match state
+                    .ssh_pool
+                    .sftp_mkdir(profile.id, &params, path, perms)
+                    .await
+                {
                     Ok(()) => {
                         state.record_audit(
                             agent_name,
@@ -1413,7 +1497,7 @@ async fn execute_tool(
             };
             match state
                 .ssh_pool
-                .sftp_delete(profile.id, &params, path, recursive)
+                .sftp_delete(profile.id, &params, path, perms, recursive)
                 .await
             {
                 Ok(()) => {
@@ -1471,6 +1555,7 @@ fn resolve_profile_and_creds(
         port: profile.port,
         username: profile.username.clone(),
         password,
+        known_hosts_dir: Some(state.data_dir.clone()),
     };
     Ok((profile, params))
 }
@@ -1488,11 +1573,10 @@ fn truncate_for_audit(s: &str, max_chars: usize) -> String {
 
 // ─── Minimal Local HTTP/1.1 + Streamable HTTP + Legacy SSE Server ───────────
 
-struct ParsedHttpRequest {
+struct HttpHead {
     method: String,
     target: String,
     headers: HashMap<String, String>,
-    body: Vec<u8>,
 }
 
 fn split_target(target: &str) -> (&str, &str) {
@@ -1528,26 +1612,71 @@ fn extract_auth_key(headers: &HashMap<String, String>, query: &str) -> Option<St
     None
 }
 
-async fn read_http_request(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> Result<Option<ParsedHttpRequest>> {
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return true;
+    }
+    let name = if let Some(rest) = h.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        h.rsplit_once(':').map(|(a, _)| a).unwrap_or(&h)
+    };
+    matches!(name, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn allowed_cors_origin(origin: &str) -> Option<&str> {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))?;
+    let host_port = rest.split('/').next()?;
+    if is_loopback_host(host_port) {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+async fn read_http_head(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+) -> std::result::Result<Option<HttpHead>, (u16, &'static str)> {
     let mut req_line = String::new();
-    let n = reader.read_line(&mut req_line).await?;
+    let n = reader
+        .read_line(&mut req_line)
+        .await
+        .map_err(|_| (400, "Bad Request"))?;
     if n == 0 {
         return Ok(None);
+    }
+    let mut total_bytes = n;
+    if total_bytes > MAX_HTTP_HEADERS_BYTES {
+        return Err((431, "Request Header Fields Too Large"));
     }
     let req_line = req_line.trim_end_matches(['\r', '\n']);
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_uppercase();
     let target = parts.next().unwrap_or("/").to_owned();
     if method.is_empty() {
-        bail!("Invalid HTTP request line");
+        return Err((400, "Bad Request"));
     }
 
     let mut headers = HashMap::new();
     loop {
         let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
+        let read = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|_| (400, "Bad Request"))?;
         if read == 0 {
             break;
+        }
+        total_bytes += read;
+        if total_bytes > MAX_HTTP_HEADERS_BYTES {
+            return Err((431, "Request Header Fields Too Large"));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -1558,6 +1687,17 @@ async fn read_http_request(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf
         }
     }
 
+    Ok(Some(HttpHead {
+        method,
+        target,
+        headers,
+    }))
+}
+
+async fn read_http_body(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    headers: &HashMap<String, String>,
+) -> std::result::Result<Vec<u8>, (u16, &'static str)> {
     let is_chunked = headers
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
@@ -1565,22 +1705,30 @@ async fn read_http_request(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf
     if is_chunked {
         loop {
             let mut size_line = String::new();
-            if reader.read_line(&mut size_line).await? == 0 {
+            if reader
+                .read_line(&mut size_line)
+                .await
+                .map_err(|_| (400, "Bad Request"))?
+                == 0
+            {
                 break;
             }
             let sz_hex = size_line.trim().split(';').next().unwrap_or("0");
-            let sz = usize::from_str_radix(sz_hex, 16).unwrap_or(0);
+            let sz = usize::from_str_radix(sz_hex, 16).map_err(|_| (400, "Bad Request"))?;
             if sz == 0 {
                 let mut trailing = String::new();
                 let _ = reader.read_line(&mut trailing).await;
                 break;
             }
-            if body.len() + sz > MAX_HTTP_BODY_BYTES {
-                bail!("HTTP request body too large");
+            if body.len().saturating_add(sz) > MAX_HTTP_BODY_BYTES {
+                return Err((413, "Payload Too Large"));
             }
             let start = body.len();
             body.resize(start + sz, 0);
-            reader.read_exact(&mut body[start..]).await?;
+            reader
+                .read_exact(&mut body[start..])
+                .await
+                .map_err(|_| (400, "Bad Request"))?;
             let mut crlf = [0u8; 2];
             let _ = reader.read_exact(&mut crlf).await;
         }
@@ -1589,18 +1737,15 @@ async fn read_http_request(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf
         .and_then(|v| v.parse::<usize>().ok())
     {
         if len > MAX_HTTP_BODY_BYTES {
-            bail!("HTTP request body too large");
+            return Err((413, "Payload Too Large"));
         }
         body.resize(len, 0);
-        reader.read_exact(&mut body).await?;
+        reader
+            .read_exact(&mut body)
+            .await
+            .map_err(|_| (400, "Bad Request"))?;
     }
-
-    Ok(Some(ParsedHttpRequest {
-        method,
-        target,
-        headers,
-        body,
-    }))
+    Ok(body)
 }
 
 async fn write_http_response(
@@ -1608,17 +1753,26 @@ async fn write_http_response(
     status: u16,
     reason: &str,
     content_type: &str,
+    origin_echo: Option<&str>,
     extra_headers: &[(&str, &str)],
     body: &[u8],
 ) -> Result<()> {
+    let cors = origin_echo
+        .map(|o| {
+            format!(
+                "Access-Control-Allow-Origin: {o}\r\n\
+                 Vary: Origin\r\n\
+                 Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
+                 Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key, Mcp-Session-Id, X-RCT-Transport\r\n\
+                 Access-Control-Expose-Headers: Mcp-Session-Id\r\n"
+            )
+        })
+        .unwrap_or_default();
     let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key, Mcp-Session-Id, X-RCT-Transport\r\n\
-         Access-Control-Expose-Headers: Mcp-Session-Id\r\n\
+         {cors}\
          Connection: close\r\n",
         body.len()
     );
@@ -1642,19 +1796,37 @@ async fn handle_http_connection(
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    let Some(req) = tokio::time::timeout(Duration::from_secs(15), read_http_request(&mut reader))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-    else {
-        return Ok(());
+    let req = match tokio::time::timeout(Duration::from_secs(15), read_http_head(&mut reader)).await {
+        Ok(Ok(Some(h))) => h,
+        Ok(Ok(None)) | Err(_) => return Ok(()),
+        Ok(Err((code, reason))) => {
+            let b = serde_json::to_vec(&json!({ "error": reason }))?;
+            return write_http_response(&mut write_half, code, reason, "application/json; charset=utf-8", None, &[], &b).await;
+        }
+    };
+
+    // Guard against DNS rebinding and cross-origin browser requests to localhost.
+    if let Some(host) = req.headers.get("host")
+        && !is_loopback_host(host)
+    {
+        let b = serde_json::to_vec(&json!({ "error": "Forbidden host header" }))?;
+        return write_http_response(&mut write_half, 403, "Forbidden", "application/json; charset=utf-8", None, &[], &b).await;
+    }
+    let origin_echo = match req.headers.get("origin") {
+        Some(origin) => match allowed_cors_origin(origin) {
+            Some(o) => Some(o),
+            None => {
+                let b = serde_json::to_vec(&json!({ "error": "Forbidden cross-origin request" }))?;
+                return write_http_response(&mut write_half, 403, "Forbidden", "application/json; charset=utf-8", None, &[], &b).await;
+            }
+        },
+        None => None,
     };
 
     let (path, query) = split_target(&req.target);
 
     if req.method == "OPTIONS" {
-        return write_http_response(&mut write_half, 204, "No Content", "text/plain", &[], b"").await;
+        return write_http_response(&mut write_half, 204, "No Content", "text/plain", origin_echo, &[], b"").await;
     }
 
     if req.method == "GET" && path == "/health" {
@@ -1663,7 +1835,7 @@ async fn handle_http_connection(
             "server": "rct-rust",
             "version": env!("CARGO_PKG_VERSION")
         }))?;
-        return write_http_response(&mut write_half, 200, "OK", "application/json; charset=utf-8", &[], &body).await;
+        return write_http_response(&mut write_half, 200, "OK", "application/json; charset=utf-8", origin_echo, &[], &body).await;
     }
 
     // Legacy SSE stream endpoint: GET /sse
@@ -1673,7 +1845,7 @@ async fn handle_http_connection(
             Ok(k) => k,
             Err(msg) => {
                 let b = serde_json::to_vec(&json!({ "error": msg }))?;
-                return write_http_response(&mut write_half, 401, "Unauthorized", "application/json; charset=utf-8", &[], &b).await;
+                return write_http_response(&mut write_half, 401, "Unauthorized", "application/json; charset=utf-8", origin_echo, &[], &b).await;
             }
         };
 
@@ -1695,11 +1867,14 @@ async fn handle_http_connection(
             a.sse_active = true;
         }
 
+        let cors_line = origin_echo
+            .map(|o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"))
+            .unwrap_or_default();
         let headers = format!(
             "HTTP/1.1 200 OK\r\n\
              Content-Type: text/event-stream\r\n\
              Cache-Control: no-cache\r\n\
-             Access-Control-Allow-Origin: *\r\n\
+             {cors_line}\
              Connection: keep-alive\r\n\r\n\
              event: endpoint\r\ndata: /messages?sessionId={session_id}\r\n\r\n"
         );
@@ -1755,17 +1930,28 @@ async fn handle_http_connection(
             Ok(k) => k,
             Err(msg) => {
                 let b = serde_json::to_vec(&json!({ "error": msg }))?;
-                return write_http_response(&mut write_half, 401, "Unauthorized", "application/json; charset=utf-8", &[], &b).await;
+                return write_http_response(&mut write_half, 401, "Unauthorized", "application/json; charset=utf-8", origin_echo, &[], &b).await;
             }
         };
         let session_id = query_param(query, "sessionId").unwrap_or("").to_owned();
         if session_id.is_empty() || state.is_session_revoked(&session_id) {
             let b = serde_json::to_vec(&json!({ "error": "Session invalid or disconnected" }))?;
-            return write_http_response(&mut write_half, 401, "Unauthorized", "application/json; charset=utf-8", &[], &b).await;
+            return write_http_response(&mut write_half, 401, "Unauthorized", "application/json; charset=utf-8", origin_echo, &[], &b).await;
         }
-        let Ok(val) = serde_json::from_slice::<Value>(&req.body) else {
+        let body = match tokio::time::timeout(Duration::from_secs(15), read_http_body(&mut reader, &req.headers)).await {
+            Ok(Ok(b)) => b,
+            Ok(Err((code, reason))) => {
+                let b = serde_json::to_vec(&json!({ "error": reason }))?;
+                return write_http_response(&mut write_half, code, reason, "application/json; charset=utf-8", origin_echo, &[], &b).await;
+            }
+            Err(_) => {
+                let b = serde_json::to_vec(&json!({ "error": "Request body timeout" }))?;
+                return write_http_response(&mut write_half, 408, "Request Timeout", "application/json; charset=utf-8", origin_echo, &[], &b).await;
+            }
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&body) else {
             let b = serde_json::to_vec(&jsonrpc_err(Value::Null, -32700, "Parse error"))?;
-            return write_http_response(&mut write_half, 400, "Bad Request", "application/json; charset=utf-8", &[], &b).await;
+            return write_http_response(&mut write_half, 400, "Bad Request", "application/json; charset=utf-8", origin_echo, &[], &b).await;
         };
         if let Some(reply) = handle_jsonrpc_request(&state, &key, &session_id, McpTransport::Sse, val).await {
             let line = serde_json::to_string(&reply)?;
@@ -1775,34 +1961,51 @@ async fn handle_http_connection(
                 let _ = tx.send(line);
             }
         }
-        return write_http_response(&mut write_half, 202, "Accepted", "application/json; charset=utf-8", &[], b"").await;
+        return write_http_response(&mut write_half, 202, "Accepted", "application/json; charset=utf-8", origin_echo, &[], b"").await;
     }
 
-    // Streamable HTTP DELETE /mcp
+    // Streamable HTTP DELETE /mcp (authenticated)
     if req.method == "DELETE" && path == "/mcp" {
+        let raw_key = extract_auth_key(&req.headers, query).unwrap_or_default();
+        if let Err(msg) = state.authenticate(&raw_key) {
+            let b = serde_json::to_vec(&json!({ "error": msg }))?;
+            return write_http_response(&mut write_half, 401, "Unauthorized", "application/json; charset=utf-8", origin_echo, &[], &b).await;
+        }
         if let Some(sid) = req.headers.get("mcp-session-id") {
             state.disconnect_agent(sid);
         }
-        return write_http_response(&mut write_half, 204, "No Content", "text/plain", &[], b"").await;
+        return write_http_response(&mut write_half, 204, "No Content", "text/plain", origin_echo, &[], b"").await;
     }
 
-    // Streamable HTTP POST /mcp
+    // Streamable HTTP POST /mcp (auth BEFORE reading body)
     if req.method == "POST" && path == "/mcp" {
         let raw_key = extract_auth_key(&req.headers, query).unwrap_or_default();
         let key = match state.authenticate(&raw_key) {
             Ok(k) => k,
             Err(msg) => {
                 let b = serde_json::to_vec(&json!({ "error": msg }))?;
-                return write_http_response(&mut write_half, 401, "Unauthorized", "application/json; charset=utf-8", &[], &b).await;
+                return write_http_response(&mut write_half, 401, "Unauthorized", "application/json; charset=utf-8", origin_echo, &[], &b).await;
+            }
+        };
+
+        let body = match tokio::time::timeout(Duration::from_secs(15), read_http_body(&mut reader, &req.headers)).await {
+            Ok(Ok(b)) => b,
+            Ok(Err((code, reason))) => {
+                let b = serde_json::to_vec(&json!({ "error": reason }))?;
+                return write_http_response(&mut write_half, code, reason, "application/json; charset=utf-8", origin_echo, &[], &b).await;
+            }
+            Err(_) => {
+                let b = serde_json::to_vec(&json!({ "error": "Request body timeout" }))?;
+                return write_http_response(&mut write_half, 408, "Request Timeout", "application/json; charset=utf-8", origin_echo, &[], &b).await;
             }
         };
 
         let transport = McpTransport::from_header(req.headers.get("x-rct-transport").map(String::as_str));
-        let Ok(val) = serde_json::from_slice::<Value>(&req.body) else {
+        let Ok(val) = serde_json::from_slice::<Value>(&body) else {
             let b = serde_json::to_vec(&jsonrpc_err(Value::Null, -32700, "Parse error"))?;
-            return write_http_response(&mut write_half, 400, "Bad Request", "application/json; charset=utf-8", &[], &b).await;
+            return write_http_response(&mut write_half, 400, "Bad Request", "application/json; charset=utf-8", origin_echo, &[], &b).await;
         };
-        let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+        let is_init = val.get("method").and_then(Value::as_str) == Some("initialize");
 
         // Reuse a stable session ID for stateless requests without Mcp-Session-Id to prevent duplicate agent cards.
         let session_id = req
@@ -1811,7 +2014,7 @@ async fn handle_http_connection(
             .filter(|s| !s.trim().is_empty())
             .cloned()
             .unwrap_or_else(|| {
-                if method == "initialize" {
+                if is_init {
                     Uuid::new_v4().to_string()
                 } else {
                     format!("stateless:{}:{}", key.id, transport.label())
@@ -1819,24 +2022,43 @@ async fn handle_http_connection(
             });
         if state.is_session_revoked(&session_id) {
             let b = serde_json::to_vec(&json!({ "error": "Session has been disconnected in RCT" }))?;
-            return write_http_response(&mut write_half, 401, "Unauthorized", "application/json; charset=utf-8", &[], &b).await;
+            return write_http_response(&mut write_half, 401, "Unauthorized", "application/json; charset=utf-8", origin_echo, &[], &b).await;
+        }
+
+        let extra = [("Mcp-Session-Id", session_id.as_str())];
+        if let Value::Array(batch) = val {
+            if batch.is_empty() {
+                let b = serde_json::to_vec(&jsonrpc_err(Value::Null, -32600, "Empty batch"))?;
+                return write_http_response(&mut write_half, 400, "Bad Request", "application/json; charset=utf-8", origin_echo, &extra, &b).await;
+            }
+            let mut replies = Vec::new();
+            for item in batch {
+                if let Some(reply) = handle_jsonrpc_request(&state, &key, &session_id, transport, item).await {
+                    replies.push(reply);
+                }
+            }
+            return if replies.is_empty() {
+                write_http_response(&mut write_half, 202, "Accepted", "application/json; charset=utf-8", origin_echo, &extra, b"").await
+            } else {
+                let b = serde_json::to_vec(&Value::Array(replies))?;
+                write_http_response(&mut write_half, 200, "OK", "application/json; charset=utf-8", origin_echo, &extra, &b).await
+            };
         }
 
         let reply_opt = handle_jsonrpc_request(&state, &key, &session_id, transport, val).await;
-        let extra = [("Mcp-Session-Id", session_id.as_str())];
         return match reply_opt {
             Some(reply) => {
                 let b = serde_json::to_vec(&reply)?;
-                write_http_response(&mut write_half, 200, "OK", "application/json; charset=utf-8", &extra, &b).await
+                write_http_response(&mut write_half, 200, "OK", "application/json; charset=utf-8", origin_echo, &extra, &b).await
             }
             None => {
-                write_http_response(&mut write_half, 202, "Accepted", "application/json; charset=utf-8", &extra, b"").await
+                write_http_response(&mut write_half, 202, "Accepted", "application/json; charset=utf-8", origin_echo, &extra, b"").await
             }
         };
     }
 
     let b = serde_json::to_vec(&json!({ "error": "Not found" }))?;
-    write_http_response(&mut write_half, 404, "Not Found", "application/json; charset=utf-8", &[], &b).await
+    write_http_response(&mut write_half, 404, "Not Found", "application/json; charset=utf-8", origin_echo, &[], &b).await
 }
 
 // ─── Stdio Mode (`rct_rust --mcp`) with Live GUI Bridge & Headless Fallback ─
@@ -1916,6 +2138,11 @@ fn forward_over_local_http(
     let mut reader = std::io::BufReader::new(stream);
     let mut status_line = String::new();
     reader.read_line(&mut status_line)?;
+    let http_status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(500);
     let mut content_len = 0usize;
     loop {
         let mut h = String::new();
@@ -1939,11 +2166,24 @@ fn forward_over_local_http(
             }
         }
     }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        reader.read_exact(&mut body)?;
+    }
+    if !(200..300).contains(&http_status) {
+        let req_id = serde_json::from_str::<Value>(line)
+            .ok()
+            .and_then(|v| v.get("id").cloned())
+            .unwrap_or(Value::Null);
+        let msg = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_else(|| format!("HTTP {http_status} from RCT MCP server"));
+        return Ok(Some(serde_json::to_string(&jsonrpc_err(req_id, -32001, msg))?));
+    }
     if content_len == 0 {
         return Ok(None);
     }
-    let mut body = vec![0u8; content_len];
-    reader.read_exact(&mut body)?;
     Ok(Some(String::from_utf8_lossy(&body).into_owned()))
 }
 
@@ -1981,7 +2221,11 @@ pub fn run_stdio_mode() -> Result<()> {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    let err = jsonrpc_err(Value::Null, -32000, format!("Bridge error: {e}"));
+                    let req_id = serde_json::from_str::<Value>(trimmed)
+                        .ok()
+                        .and_then(|v| v.get("id").cloned())
+                        .unwrap_or(Value::Null);
+                    let err = jsonrpc_err(req_id, -32000, format!("Bridge error: {e}"));
                     writeln!(stdout, "{}", serde_json::to_string(&err)?)?;
                     stdout.flush()?;
                 }
@@ -1990,16 +2234,17 @@ pub fn run_stdio_mode() -> Result<()> {
         return Ok(());
     }
 
-    // Headless fallback: handle JSON-RPC directly with the exact same encrypted config & RBAC.
-    let key = cfg
-        .authenticate(&raw_key)
-        .map_err(|e| anyhow::anyhow!("MCP auth failed: {e}"))?
-        .clone();
+    // Headless fallback: verify enabled + reload config before EVERY request so revocations apply immediately.
+    if !cfg.enabled {
+        bail!("MCP server is disabled in RCT settings");
+    }
+    cfg.authenticate(&raw_key)
+        .map_err(|e| anyhow::anyhow!("MCP auth failed: {e}"))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let state = Arc::new(McpRuntimeState::new(data_dir, cfg, None));
+    let state = Arc::new(McpRuntimeState::new(data_dir.clone(), cfg, None));
     let session_id = Uuid::new_v4().to_string();
 
     for line_res in stdin.lock().lines() {
@@ -2017,6 +2262,24 @@ pub fn run_stdio_mode() -> Result<()> {
                 continue;
             }
         };
+        let req_id = val.get("id").cloned().unwrap_or(Value::Null);
+        let fresh_cfg = McpConfig::load_from_dir(&data_dir);
+        if !fresh_cfg.enabled {
+            let err = jsonrpc_err(req_id, -32001, "MCP server is disabled in RCT settings");
+            writeln!(stdout, "{}", serde_json::to_string(&err)?)?;
+            stdout.flush()?;
+            continue;
+        }
+        let key = match fresh_cfg.authenticate(&raw_key) {
+            Ok(k) => k.clone(),
+            Err(msg) => {
+                let err = jsonrpc_err(req_id, -32001, msg);
+                writeln!(stdout, "{}", serde_json::to_string(&err)?)?;
+                stdout.flush()?;
+                continue;
+            }
+        };
+        state.reload_config(fresh_cfg);
         if let Some(reply) = runtime.block_on(handle_jsonrpc_request(
             &state,
             &key,
@@ -2302,11 +2565,10 @@ mod tests {
             .collect();
         assert_eq!(cursor_agents.len(), 1);
 
-        // 3) disconnect_all_agents clears everything
+        // 3) disconnect_all_agents clears and revokes all sessions including stateless
         state.disconnect_all_agents();
         assert!(state.connected_agents_snapshot().is_empty());
 
-        // Stateless call still works after manual clear since key itself is still enabled
         let (st, _, _) = raw_http_call(
             port,
             "POST",
@@ -2317,7 +2579,35 @@ mod tests {
             ],
             r#"{"jsonrpc":"2.0","id":99,"method":"ping"}"#,
         );
+        assert_eq!(st, 401);
+
+        // 4) DELETE /mcp without auth -> 401; Origin mismatch -> 403
+        let (st, _, _) = raw_http_call(port, "DELETE", "/mcp", &[], "");
+        assert_eq!(st, 401);
+        let (st, _, _) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &[("Origin", "https://evil.example"), ("Authorization", &auth_hdr)],
+            r#"{"jsonrpc":"2.0","id":100,"method":"ping"}"#,
+        );
+        assert_eq!(st, 403);
+
+        // 5) JSON-RPC batch array with fresh session
+        let (st, _, batch_body) = raw_http_call(
+            port,
+            "POST",
+            "/mcp",
+            &[
+                ("Content-Type", "application/json; charset=utf-8"),
+                ("Authorization", &auth_hdr),
+                ("Mcp-Session-Id", "batch-session-1"),
+            ],
+            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"ping"}]"#,
+        );
         assert_eq!(st, 200);
+        let batch_val: Value = serde_json::from_str(&batch_body).unwrap();
+        assert_eq!(batch_val.as_array().unwrap().len(), 2);
 
         handle.stop();
         let _ = std::fs::remove_dir_all(&dir);

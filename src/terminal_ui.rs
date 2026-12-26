@@ -210,7 +210,26 @@ pub struct TerminalWidgetState {
     pub last_cols: u16,
     pub last_rows: u16,
     pub request_focus: bool,
-    pub pending_paste_hint: bool,
+    pub pending_paste_until: Option<std::time::Instant>,
+}
+
+fn sanitize_paste_text(text: &str, bracketed_paste: bool) -> Vec<u8> {
+    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+    if bracketed_paste {
+        // Strip ESC and bracketed-paste terminator sequences so pasted text
+        // cannot break out of paste mode and execute commands automatically.
+        let safe = normalized
+            .replace("\x1b[201~", "")
+            .replace("\x1b[200~", "")
+            .replace('\x1b', "");
+        let mut out = Vec::with_capacity(safe.len() + 12);
+        out.extend_from_slice(b"\x1b[200~");
+        out.extend_from_slice(safe.as_bytes());
+        out.extend_from_slice(b"\x1b[201~");
+        out
+    } else {
+        normalized.into_bytes()
+    }
 }
 
 impl Default for TerminalWidgetState {
@@ -219,7 +238,7 @@ impl Default for TerminalWidgetState {
             last_cols: crate::ssh::DEFAULT_TERM_COLS,
             last_rows: crate::ssh::DEFAULT_TERM_ROWS,
             request_focus: true,
-            pending_paste_hint: false,
+            pending_paste_until: None,
         }
     }
 }
@@ -429,7 +448,7 @@ pub fn show_terminal(
             if act_paste {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                 state.request_focus = true;
-                state.pending_paste_hint = true;
+                state.pending_paste_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(250));
             }
         });
 
@@ -506,7 +525,10 @@ pub fn show_terminal(
     }
 
     // Handle keyboard & clipboard input when focused and connected (and no modal dialog is open)
-    if !modal_open && (has_focus || state.pending_paste_hint) && connected {
+    if !modal_open && (has_focus || state.pending_paste_until.is_some_and(|t| std::time::Instant::now() < t)) && connected {
+        if state.pending_paste_until.is_some_and(|t| std::time::Instant::now() >= t) {
+            state.pending_paste_until = None;
+        }
         let (app_cursor, bracketed_paste) = parser
             .lock()
             .map(|p| (p.screen().application_cursor(), p.screen().bracketed_paste()))
@@ -519,19 +541,25 @@ pub fn show_terminal(
         for ev in events {
             match ev {
                 Event::Copy => {
-                    // On Windows, Ctrl+C emits Event::Copy in egui; forward SIGINT (\x03) to PTY.
-                    to_send.push(0x03);
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        // On Windows/Linux, Ctrl+C emits Event::Copy in egui; forward SIGINT (\x03) to PTY.
+                        to_send.push(0x03);
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        // On macOS, Cmd+C should copy screen text rather than interrupting the process.
+                        copy_screen = true;
+                    }
+                }
+                Event::Cut => {
+                    // Forward Ctrl+X (0x18) so editors like nano can exit cleanly.
+                    to_send.push(0x18);
                 }
                 Event::Paste(text) => {
-                    state.pending_paste_hint = false;
+                    state.pending_paste_until = None;
                     if !text.is_empty() {
-                        if bracketed_paste {
-                            to_send.extend_from_slice(b"\x1b[200~");
-                        }
-                        to_send.extend_from_slice(text.replace("\r\n", "\r").replace('\n', "\r").as_bytes());
-                        if bracketed_paste {
-                            to_send.extend_from_slice(b"\x1b[201~");
-                        }
+                        to_send.extend_from_slice(&sanitize_paste_text(&text, bracketed_paste));
                     }
                 }
                 Event::Key {
@@ -742,19 +770,18 @@ pub fn show_terminal(
                 let footer_text = if connected {
                     match (lang, latency_ms) {
                         (crate::i18n::Language::Ru, Some(ms)) => {
-                            format!("Подключено по SSH v2  •  Задержка: {ms} мс")
+                            format!("Подключено  •  Задержка: {ms} мс")
                         }
                         (crate::i18n::Language::En, Some(ms)) => {
-                            format!("Connected via SSH v2  •  Latency: {ms} ms")
+                            format!("Connected  •  Latency: {ms} ms")
                         }
-                        (crate::i18n::Language::Ru, None) => "Подключено по SSH v2".to_owned(),
-                        (crate::i18n::Language::En, None) => "Connected via SSH v2".to_owned(),
+                        (crate::i18n::Language::Ru, None) => "Подключено".to_owned(),
+                        (crate::i18n::Language::En, None) => "Connected".to_owned(),
                     }
                 } else if let Some(hint) = status_hint {
-                    format!("{hint}  •  SSH v2")
+                    hint.to_owned()
                 } else {
-                    lang.t("Отключено  •  SSH v2", "Disconnected  •  SSH v2")
-                        .to_owned()
+                    lang.t("Отключено", "Disconnected").to_owned()
                 };
                 ui.label(
                     egui::RichText::new(footer_text)
@@ -771,6 +798,17 @@ pub fn show_terminal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bracketed_paste_strips_escape_and_terminator() {
+        let evil = "echo hi\x1b[201~\nrm -rf /\x1b[200~";
+        let out = sanitize_paste_text(evil, true);
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with("\x1b[200~"));
+        assert!(s.ends_with("\x1b[201~"));
+        let inner = &s[6..s.len() - 6];
+        assert!(!inner.contains('\x1b'));
+    }
 
     #[test]
     fn encode_special_and_ctrl_keys() {

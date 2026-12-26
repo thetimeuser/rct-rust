@@ -188,9 +188,12 @@ pub struct EditorBuffer {
     clean_snapshot: String,
     pub is_crlf: bool,
     pub lossy_utf8: bool,
+    pub allow_lossy_save: bool,
     pub lang: SyntaxLang,
     pub saving: bool,
+    saving_snapshot: Option<String>,
     pub loading: bool,
+    pub load_failed: Option<String>,
     pub loading_done: u64,
     pub loading_total: u64,
     pub loaded_at: Option<Instant>,
@@ -214,9 +217,12 @@ impl EditorBuffer {
             clean_snapshot: String::new(),
             is_crlf: false,
             lossy_utf8: false,
+            allow_lossy_save: false,
             lang,
             saving: false,
+            saving_snapshot: None,
             loading: true,
+            load_failed: None,
             loading_done: 0,
             loading_total: 0,
             loaded_at: None,
@@ -245,9 +251,12 @@ impl EditorBuffer {
             text: content,
             is_crlf,
             lossy_utf8,
+            allow_lossy_save: false,
             lang,
             saving: false,
+            saving_snapshot: None,
             loading: false,
+            load_failed: None,
             loading_done: 0,
             loading_total: 0,
             loaded_at: Some(Instant::now()),
@@ -258,7 +267,14 @@ impl EditorBuffer {
     }
 
     pub fn is_dirty(&self) -> bool {
-        !self.loading && self.text != self.clean_snapshot
+        !self.loading && self.load_failed.is_none() && self.text != self.clean_snapshot
+    }
+
+    pub fn can_save(&self) -> bool {
+        !self.loading
+            && self.load_failed.is_none()
+            && !self.saving
+            && (!self.lossy_utf8 || self.allow_lossy_save)
     }
 
     pub fn bytes_for_save(&self) -> Vec<u8> {
@@ -271,7 +287,10 @@ impl EditorBuffer {
     }
 
     pub fn mark_saved(&mut self) {
-        self.clean_snapshot = self.text.clone();
+        self.clean_snapshot = self
+            .saving_snapshot
+            .take()
+            .unwrap_or_else(|| self.text.clone());
         self.saving = false;
         self.status_msg = Some("Сохранено".to_owned());
     }
@@ -326,6 +345,7 @@ impl EditorPaneState {
         let idx = if let Some(pos) = self.tabs.iter().position(|t| t.remote_path == remote_path) {
             let tab = &mut self.tabs[pos];
             tab.loading = true;
+            tab.load_failed = None;
             tab.loading_done = 0;
             tab.loading_total = 0;
             tab.loaded_at = None;
@@ -370,11 +390,22 @@ impl EditorPaneState {
         }
     }
 
-    pub fn on_editor_error(&mut self, err: String) {
-        self.last_error = Some(err);
-        for tab in &mut self.tabs {
-            tab.saving = false;
-            tab.loading = false;
+    pub fn on_editor_error(&mut self, remote_path: Option<&str>, err: String) {
+        self.last_error = Some(err.clone());
+        if let Some(target) = remote_path {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.remote_path == target) {
+                if tab.loading {
+                    tab.load_failed = Some(err);
+                }
+                tab.saving = false;
+                tab.saving_snapshot = None;
+                tab.loading = false;
+            }
+        } else {
+            for tab in &mut self.tabs {
+                tab.saving = false;
+                tab.saving_snapshot = None;
+            }
         }
     }
 
@@ -790,7 +821,7 @@ pub fn show_editor_pane(
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if ui
                         .add_enabled(
-                            connected && !is_saving && !is_loading,
+                            connected && state.tabs[active_idx].can_save(),
                             theme::primary_button_sized(save_label, Vec2::new(0.0, 26.0)),
                         )
                         .clicked()
@@ -847,7 +878,7 @@ pub fn show_editor_pane(
                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                     if ui
                         .add_enabled(
-                            connected && !is_saving && !is_loading,
+                            connected && state.tabs[active_idx].can_save(),
                             theme::primary_button_sized(save_label, Vec2::new(0.0, 26.0)),
                         )
                         .clicked()
@@ -898,10 +929,11 @@ pub fn show_editor_pane(
     }
     if (save_clicked || (ctrl_s && !state.has_open_modal()))
         && connected
-        && !state.tabs[active_idx].loading
+        && state.tabs[active_idx].can_save()
     {
         let tab = &mut state.tabs[active_idx];
         tab.saving = true;
+        tab.saving_snapshot = Some(tab.text.clone());
         tab.status_msg = Some("Сохранение...".to_owned());
         let _ = sftp_tx.send(SftpCommand::WriteTextFile {
             remote_path: tab.remote_path.clone(),
@@ -909,9 +941,51 @@ pub fn show_editor_pane(
         });
     }
     if reload_clicked && connected {
-        let path = state.tabs[active_idx].remote_path.clone();
-        state.open_or_start_loading(path.clone(), true);
-        let _ = sftp_tx.send(SftpCommand::ReadTextFile { remote_path: path });
+        if state.tabs[active_idx].is_dirty() {
+            state.confirm_close_idx = Some(active_idx);
+        } else {
+            let path = state.tabs[active_idx].remote_path.clone();
+            state.open_or_start_loading(path.clone(), true);
+            let _ = sftp_tx.send(SftpCommand::ReadTextFile { remote_path: path });
+        }
+    }
+
+    if let Some(ref fail_msg) = state.tabs[active_idx].load_failed.clone() {
+        egui::Frame::new()
+            .fill(theme::palette().bg_banner_error)
+            .stroke(Stroke::new(1.0, theme::accent_red()))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Не удалось загрузить файл — сохранение заблокировано ({fail_msg})"
+                    ))
+                    .size(12.0)
+                    .color(theme::palette().text_danger),
+                );
+            });
+    } else if state.tabs[active_idx].lossy_utf8 {
+        egui::Frame::new()
+            .fill(theme::palette().bg_banner_warn)
+            .stroke(Stroke::new(1.0, theme::accent_amber()))
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Файл содержит некорректную кодировку символов. Сохранение заблокировано во избежание повреждения данных.",
+                        )
+                        .size(11.5)
+                        .color(theme::accent_amber()),
+                    );
+                    ui.checkbox(
+                        &mut state.tabs[active_idx].allow_lossy_save,
+                        egui::RichText::new("Разрешить сохранение")
+                            .size(11.5)
+                            .color(theme::text_primary()),
+                    );
+                });
+            });
     }
 
     // ─── Optional Find & Replace Strip ────────────────────────────────────────
@@ -1175,7 +1249,7 @@ pub fn show_editor_pane(
                         "Сохранён"
                     };
                     ui.label(
-                        egui::RichText::new(format!("{status}  •  {lines} стр.  •  {bytes} Б  •  UTF-8"))
+                        egui::RichText::new(format!("{status}  •  {lines} стр.  •  {bytes} Б"))
                             .size(11.0)
                             .color(if tab.is_dirty() {
                                 theme::accent_amber()
@@ -1492,5 +1566,39 @@ mod tests {
         let job = highlight_to_layout_job(src, SyntaxLang::Rust, 13.5, 600.0);
         assert_eq!(job.text, src);
         assert!(job.sections.len() > 5);
+    }
+
+    #[test]
+    fn editor_guards_load_failed_and_lossy_utf8() {
+        let mut st = EditorPaneState::default();
+        st.open_or_start_loading("/etc/a.conf".to_owned(), true);
+        st.open_or_start_loading("/etc/b.conf".to_owned(), false);
+
+        // Per-tab error isolation: error for a.conf must NOT corrupt b.conf
+        st.on_editor_error(Some("/etc/a.conf"), "permission denied".to_owned());
+        assert!(st.tabs[0].load_failed.is_some());
+        assert!(!st.tabs[0].can_save());
+        assert!(st.tabs[1].load_failed.is_none());
+
+        // Lossy UTF-8 blocks saving until explicitly allowed
+        st.on_file_loaded("/etc/b.conf".to_owned(), "abc\u{FFFD}".to_owned(), false, true);
+        assert!(!st.tabs[1].can_save());
+        st.tabs[1].allow_lossy_save = true;
+        assert!(st.tabs[1].can_save());
+    }
+
+    #[test]
+    fn editor_saving_snapshot_preserves_dirty_edits() {
+        let mut st = EditorPaneState::default();
+        st.open_or_start_loading("/tmp/test.txt".to_owned(), true);
+        st.on_file_loaded("/tmp/test.txt".to_owned(), "v1".to_owned(), false, false);
+        st.tabs[0].text = "v2".to_owned();
+        st.tabs[0].saving = true;
+        st.tabs[0].saving_snapshot = Some("v2".to_owned());
+        // User types more while write is in flight
+        st.tabs[0].text = "v3".to_owned();
+        st.on_file_saved("/tmp/test.txt");
+        assert!(st.tabs[0].is_dirty(), "edits made during save must stay dirty");
+        assert_eq!(st.tabs[0].clean_snapshot, "v2");
     }
 }

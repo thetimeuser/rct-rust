@@ -60,7 +60,7 @@ impl ReleaseInfo {
     }
 }
 
-pub fn parse_semver(s: &str) -> Option<(u32, u32, u32, u32)> {
+pub fn parse_semver(s: &str) -> Option<(u32, u32, u32, u8, u32)> {
     let clean = s.trim().trim_start_matches(['v', 'V']);
     let core = clean.split('+').next()?;
     let mut parts = core.split('.');
@@ -71,18 +71,37 @@ pub fn parse_semver(s: &str) -> Option<(u32, u32, u32, u32)> {
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(patch_raw.len());
     let patch = patch_raw[..digit_end].parse::<u32>().ok()?;
-    let suffix = patch_raw[digit_end..].trim_start_matches(['-', '_', '+']);
-    let hotfix = if suffix.len() >= 3 && suffix[..3].eq_ignore_ascii_case("fix") {
-        let rest = &suffix[3..];
-        if rest.is_empty() {
+    let mut suffix_owned = patch_raw[digit_end..].to_owned();
+    for extra in parts {
+        suffix_owned.push('.');
+        suffix_owned.push_str(extra);
+    }
+    let suffix = suffix_owned.trim_start_matches(['-', '_', '+']);
+    if suffix.is_empty() {
+        return Some((major, minor, patch, 1, 0));
+    }
+    let prefix: String = suffix.chars().take(3).collect();
+    if prefix.eq_ignore_ascii_case("fix") {
+        let rest: String = suffix.chars().skip(3).collect();
+        let n = if rest.is_empty() {
             1
         } else {
             rest.parse::<u32>().unwrap_or(1)
-        }
+        };
+        Some((major, minor, patch, 2, n))
+    } else if suffix.to_ascii_lowercase().starts_with("alpha")
+        || suffix.to_ascii_lowercase().starts_with("beta")
+        || suffix.to_ascii_lowercase().starts_with("rc")
+    {
+        let num: u32 = suffix
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|p| p.parse::<u32>().ok())
+            .next_back()
+            .unwrap_or(0);
+        Some((major, minor, patch, 0, num))
     } else {
-        0
-    };
-    Some((major, minor, patch, hotfix))
+        Some((major, minor, patch, 1, 0))
+    }
 }
 
 pub fn is_newer(remote: &str, current: &str) -> bool {
@@ -273,22 +292,18 @@ struct GhRelease {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn parse_https_url(url: &str) -> Result<(String, u16, String, bool)> {
-    let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r)
-    } else {
-        bail!("unsupported URL scheme: {url}");
-    };
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| anyhow::anyhow!("only HTTPS URLs are permitted: {url}"))?;
     let (host_port, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
     let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h.to_owned(), p.parse::<u16>().unwrap_or(if secure { 443 } else { 80 })),
-        None => (host_port.to_owned(), if secure { 443 } else { 80 }),
+        Some((h, p)) => (h.to_owned(), p.parse::<u16>().unwrap_or(443)),
+        None => (host_port.to_owned(), 443),
     };
-    Ok((host, port, path.to_owned(), secure))
+    Ok((host, port, path.to_owned(), true))
 }
 
 #[cfg(windows)]
@@ -302,7 +317,7 @@ fn winhttp_get_stream(
         WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
         WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
         WinHttpSetOption, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
+        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
         WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
     use windows::core::{HSTRING, PCWSTR};
@@ -326,7 +341,7 @@ fn winhttp_get_stream(
             return Err(anyhow!("WinHttpOpen failed"));
         }
 
-        let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
         let policy_bytes = policy.to_le_bytes();
         let _ = WinHttpSetOption(
             Some(session),
@@ -516,11 +531,12 @@ pub fn verify_asset_sha256(sums_url: &str, asset_name: &str, file_path: &Path) -
             None
         }
     });
-    if let Some(exp) = expected {
-        let actual = sha256_file(file_path)?;
-        if actual != exp {
-            bail!("SHA-256 mismatch for {asset_name}: expected {exp}, got {actual}");
-        }
+    let Some(exp) = expected else {
+        bail!("SHA-256 entry for {asset_name} is missing from SHA256SUMS.txt");
+    };
+    let actual = sha256_file(file_path)?;
+    if actual != exp {
+        bail!("SHA-256 mismatch for {asset_name}: expected {exp}, got {actual}");
     }
     Ok(())
 }
@@ -544,11 +560,17 @@ pub fn apply_update_and_relaunch(mode: &InstallMode, downloaded_path: &Path) -> 
                    if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}\r\n\
                    Start-Sleep -Milliseconds 250\r\n\
                  }}\r\n\
-                 for ($i = 0; $i -lt 20; $i++) {{\r\n\
-                   try {{ Move-Item -Force -Path $src -Destination $dst; break }}\r\n\
+                 $moved = $false\r\n\
+                 for ($i = 0; $i -lt 25; $i++) {{\r\n\
+                   try {{ Move-Item -Force -Path $src -Destination $dst -ErrorAction Stop; $moved = $true; break }}\r\n\
                    catch {{ Start-Sleep -Milliseconds 300 }}\r\n\
                  }}\r\n\
-                 if (Test-Path $dst) {{ Start-Process -FilePath $dst }}\r\n\
+                 if ($moved -and (Test-Path $dst)) {{\r\n\
+                   Start-Process -FilePath $dst\r\n\
+                 }} else {{\r\n\
+                   Add-Type -AssemblyName System.Windows.Forms\r\n\
+                   [System.Windows.Forms.MessageBox]::Show('Failed to replace RCT executable during update. Please close RCT and install manually.', 'RCT Update Error')\r\n\
+                 }}\r\n\
                  Remove-Item -Force -Path $PSCommandPath -ErrorAction SilentlyContinue\r\n"
             );
             std::fs::write(&ps_path, script)?;
@@ -601,10 +623,13 @@ mod tests {
 
     #[test]
     fn semver_comparison_works() {
-        assert_eq!(parse_semver("v0.1.2"), Some((0, 1, 2, 0)));
-        assert_eq!(parse_semver("v0.1.2fix"), Some((0, 1, 2, 1)));
-        assert_eq!(parse_semver("0.1.2fix2"), Some((0, 1, 2, 2)));
-        assert_eq!(parse_semver("1.4.0-beta.1"), Some((1, 4, 0, 0)));
+        assert_eq!(parse_semver("v0.1.2"), Some((0, 1, 2, 1, 0)));
+        assert_eq!(parse_semver("v0.1.2fix"), Some((0, 1, 2, 2, 1)));
+        assert_eq!(parse_semver("0.1.2fix2"), Some((0, 1, 2, 2, 2)));
+        assert_eq!(parse_semver("1.4.0-beta.1"), Some((1, 4, 0, 0, 1)));
+        // Must never panic on non-ASCII UTF-8 suffix
+        assert!(parse_semver("0.2.0яя").is_some());
+        assert!(is_newer("0.3.0", "0.3.0-beta.1"));
         assert!(is_newer("v0.1.2", "0.1.1"));
         assert!(is_newer("v0.1.2fix", "0.1.2"));
         assert!(is_newer("0.1.2fix2", "0.1.2fix"));
@@ -613,5 +638,7 @@ mod tests {
         assert!(!is_newer("v0.1.2fix", "0.1.2fix"));
         assert!(!is_newer("v0.1.1", "0.1.1"));
         assert!(!is_newer("0.1.0", "0.1.1"));
+        assert!(parse_https_url("http://example.com/a").is_err());
+        assert!(parse_https_url("https://example.com/a").is_ok());
     }
 }

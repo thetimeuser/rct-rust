@@ -139,6 +139,19 @@ fn default_install_dir() -> PathBuf {
     base.join("Programs").join("RCT")
 }
 
+/// Ensures user-picked folders get their own `\RCT` subdirectory so uninstall never touches unrelated files.
+fn ensure_rct_subdir(dir: &Path) -> PathBuf {
+    let ends_with_rct = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("rct"))
+        .unwrap_or(false);
+    if ends_with_rct {
+        dir.to_path_buf()
+    } else {
+        dir.join("RCT")
+    }
+}
+
 fn start_menu_shortcut_path() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
     Some(
@@ -499,7 +512,7 @@ fn perform_uninstall(install_dir: &Path) {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let dir_esc = install_dir.to_string_lossy().replace('\'', "''");
         let ps = format!(
-            "Start-Sleep -Milliseconds 600; Remove-Item -Force -Path '{dir_esc}\\uninstall.exe' -ErrorAction SilentlyContinue; Remove-Item -Force -Recurse -Path '{dir_esc}' -ErrorAction SilentlyContinue"
+            "Start-Sleep -Milliseconds 600; Remove-Item -Force -Path '{dir_esc}\\uninstall.exe' -ErrorAction SilentlyContinue; if ((Test-Path '{dir_esc}') -and (@(Get-ChildItem -Force -Path '{dir_esc}').Count -eq 0)) {{ Remove-Item -Force -Path '{dir_esc}' -ErrorAction SilentlyContinue }}"
         );
         let _ = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
@@ -824,8 +837,8 @@ impl eframe::App for InstallerApp {
         );
 
         let sub_text = self.t(
-            "Нативный SSH & SFTP клиент\nдля Windows",
-            "Native SSH & SFTP client\nfor Windows",
+            "Клиент SSH и SFTP\nдля Windows",
+            "SSH & SFTP Client\nfor Windows",
         );
         sp.text(
             Pos2::new(sidebar_rect.center().x, title_y + 38.0),
@@ -1015,7 +1028,7 @@ impl eframe::App for InstallerApp {
                     if bresp.clicked()
                         && let Some(dir) = rfd::FileDialog::new().pick_folder()
                     {
-                        self.install_dir = dir.display().to_string();
+                        self.install_dir = ensure_rct_subdir(&dir).display().to_string();
                     }
                 });
 
@@ -1297,5 +1310,21 @@ mod tests {
         assert!(required_space_mb() >= 12);
         #[cfg(windows)]
         assert_eq!(drive_root_for(r"D:\Apps\RCT"), r"D:\");
+    }
+
+    #[test]
+    fn ensure_rct_subdir_appends_when_needed() {
+        assert_eq!(
+            ensure_rct_subdir(Path::new(r"D:\Apps")),
+            PathBuf::from(r"D:\Apps\RCT")
+        );
+        assert_eq!(
+            ensure_rct_subdir(Path::new(r"D:\Apps\RCT")),
+            PathBuf::from(r"D:\Apps\RCT")
+        );
+        assert_eq!(
+            ensure_rct_subdir(Path::new(r"D:\Apps\rct")),
+            PathBuf::from(r"D:\Apps\rct")
+        );
     }
 }

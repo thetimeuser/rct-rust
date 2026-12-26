@@ -75,6 +75,7 @@ pub struct ProfileStore {
     profiles_path: PathBuf,
     vault: VaultCipher,
     profiles: Vec<ServerProfile>,
+    readonly: bool,
 }
 
 impl ProfileStore {
@@ -112,7 +113,21 @@ impl ProfileStore {
             profiles_path,
             vault,
             profiles,
+            readonly: false,
         })
+    }
+
+    pub fn open_readonly_empty() -> Self {
+        Self {
+            profiles_path: PathBuf::new(),
+            vault: VaultCipher::in_memory_ephemeral(),
+            profiles: Vec::new(),
+            readonly: true,
+        }
+    }
+
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
     }
 
     pub fn profiles(&self) -> &[ServerProfile] {
@@ -200,6 +215,9 @@ impl ProfileStore {
     }
 
     fn save(&self) -> Result<()> {
+        if self.readonly {
+            anyhow::bail!("Хранилище профилей открыто в режиме только для чтения (ошибка загрузки profiles.json)");
+        }
         let payload = ProfilesFile {
             version: 1,
             profiles: self.profiles.clone(),

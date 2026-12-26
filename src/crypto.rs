@@ -123,38 +123,59 @@ pub struct VaultCipher {
     key_bytes: [u8; KEY_LEN],
 }
 
+#[cfg(unix)]
+fn set_unix_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+}
+
+#[cfg(not(unix))]
+fn set_unix_mode(_path: &Path, _mode: u32) {}
+
 impl VaultCipher {
-    /// Load or generate a 32-byte AES-256 master key protected on disk by Windows DPAPI.
+    /// Load or generate a 32-byte AES-256 master key protected on disk by Windows DPAPI
+    /// (or restricted to 0600 permissions inside a 0700 directory on Unix).
     pub fn load_or_create(key_path: &Path) -> Result<Self> {
+        if let Some(parent) = key_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+            set_unix_mode(parent, 0o700);
+        }
         if key_path.exists() {
+            set_unix_mode(key_path, 0o600);
             let protected = std::fs::read(key_path)
                 .with_context(|| format!("Не удалось прочитать ключ хранилища: {}", key_path.display()))?;
             let raw = platform::dpapi_unprotect(&protected)
-                .context("Не удалось расшифровать мастер-ключ через Windows DPAPI")?;
+                .context("Не удалось загрузить ключ хранилища")?;
             if raw.len() != KEY_LEN {
-                anyhow::bail!("Некорректная длина мастер-ключа: {}", raw.len());
+                anyhow::bail!("Некорректный ключ хранилища");
             }
             let mut key_bytes = [0u8; KEY_LEN];
             key_bytes.copy_from_slice(&raw);
             Ok(Self { key_bytes })
         } else {
-            if let Some(parent) = key_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
             let generated = Key::<Aes256Gcm>::generate();
             let mut key_bytes = [0u8; KEY_LEN];
             key_bytes.copy_from_slice(generated.as_slice());
 
             let protected = platform::dpapi_protect(&key_bytes)
-                .context("Не удалось защитить мастер-ключ через Windows DPAPI")?;
+                .context("Не удалось сохранить ключ хранилища")?;
             write_atomic(key_path, &protected)?;
+            set_unix_mode(key_path, 0o600);
             Ok(Self { key_bytes })
         }
     }
 
+    pub fn in_memory_ephemeral() -> Self {
+        let mut key_bytes = [0u8; KEY_LEN];
+        key_bytes.copy_from_slice(Key::<Aes256Gcm>::generate().as_slice());
+        Self { key_bytes }
+    }
+
     fn cipher(&self) -> Result<Aes256Gcm> {
         let key = Key::<Aes256Gcm>::try_from(self.key_bytes.as_slice())
-            .map_err(|_| anyhow::anyhow!("Некорректный формат AES-256 ключа"))?;
+            .map_err(|_| anyhow::anyhow!("Некорректный ключ хранилища"))?;
         Ok(Aes256Gcm::new(&key))
     }
 
@@ -163,7 +184,7 @@ impl VaultCipher {
         let nonce = Nonce::generate();
         let ciphertext = cipher
             .encrypt(&nonce, plaintext.as_bytes())
-            .map_err(|_| anyhow::anyhow!("Ошибка шифрования AES-256-GCM"))?;
+            .map_err(|_| anyhow::anyhow!("Ошибка защиты данных"))?;
 
         let mut payload = Vec::with_capacity(NONCE_LEN + ciphertext.len());
         payload.extend_from_slice(nonce.as_slice());
@@ -174,18 +195,18 @@ impl VaultCipher {
     pub fn decrypt_secret(&self, encoded: &str) -> Result<String> {
         let payload = BASE64
             .decode(encoded.trim())
-            .context("Повреждённый Base64 шифротекст пароля")?;
+            .context("Некорректный формат данных")?;
         if payload.len() < NONCE_LEN + 16 {
-            anyhow::bail!("Слишком короткий шифротекст пароля");
+            anyhow::bail!("Некорректный формат данных");
         }
         let (nonce_bytes, ciphertext) = payload.split_at(NONCE_LEN);
         let nonce = Nonce::try_from(nonce_bytes)
-            .map_err(|_| anyhow::anyhow!("Некорректный nonce для AES-256-GCM"))?;
+            .map_err(|_| anyhow::anyhow!("Некорректный формат данных"))?;
         let cipher = self.cipher()?;
         let plaintext = cipher
             .decrypt(&nonce, ciphertext)
-            .map_err(|_| anyhow::anyhow!("Не удалось расшифровать пароль (ошибка проверки подлинности GCM)"))?;
-        String::from_utf8(plaintext).context("Расшифрованный пароль не является корректным UTF-8")
+            .map_err(|_| anyhow::anyhow!("Ошибка чтения данных"))?;
+        String::from_utf8(plaintext).context("Некорректный формат данных")
     }
 }
 
@@ -208,16 +229,47 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    use std::io::Write;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
+        set_unix_mode(parent, 0o700);
     }
-    let tmp_path: PathBuf = path.with_extension("tmp");
-    std::fs::write(&tmp_path, bytes)?;
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_owned());
+    let tmp_name = format!(
+        ".{fname}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path: PathBuf = path
+        .parent()
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+
+    let write_res = (|| -> Result<()> {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        set_unix_mode(&tmp_path, 0o600);
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         // Fallback for Windows cases where destination exists and rename refuses to overwrite.
-        std::fs::copy(&tmp_path, path).with_context(|| format!("Ошибка записи {}: {err}", path.display()))?;
+        let copy_res = std::fs::copy(&tmp_path, path)
+            .with_context(|| format!("Ошибка записи {}: {err}", path.display()));
         let _ = std::fs::remove_file(&tmp_path);
+        copy_res?;
     }
+    set_unix_mode(path, 0o600);
     Ok(())
 }
 

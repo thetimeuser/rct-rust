@@ -25,6 +25,35 @@ pub enum OutboundDragOutcome {
     Cancelled,
 }
 
+fn is_win_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim();
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub fn sanitize_win_filename(name: &str) -> String {
     let mut out: String = name
         .chars()
@@ -37,10 +66,32 @@ pub fn sanitize_win_filename(name: &str) -> String {
     while out.ends_with('.') || out.ends_with(' ') {
         out.pop();
     }
-    if out.is_empty() {
-        "download".to_owned()
-    } else {
-        out
+    if out.is_empty() || out == "." || out == ".." {
+        return "download".to_owned();
+    }
+    if is_win_reserved_name(&out) {
+        return format!("_{out}");
+    }
+    out
+}
+
+/// Safely joins a single remote filename onto `dir`, rejecting path traversal,
+/// absolute paths, separators, drive prefixes, and Windows reserved device names.
+pub fn safe_local_child(dir: &std::path::Path, remote_name: &str) -> Result<PathBuf> {
+    if remote_name.is_empty()
+        || remote_name == "."
+        || remote_name == ".."
+        || remote_name.contains('/')
+        || remote_name.contains('\\')
+        || remote_name.contains('\0')
+    {
+        anyhow::bail!("Недопустимое имя файла от сервера: {remote_name:?}");
+    }
+    let clean = sanitize_win_filename(remote_name);
+    let mut parts = std::path::Path::new(&clean).components();
+    match (parts.next(), parts.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(dir.join(clean)),
+        _ => anyhow::bail!("Недопустимое имя файла от сервера: {remote_name:?}"),
     }
 }
 
@@ -423,5 +474,21 @@ mod tests {
         assert_eq!(sanitize_win_filename("bad:file*name?.txt "), "bad_file_name_.txt");
         assert_eq!(sanitize_win_filename("..."), "download");
         assert_eq!(sanitize_win_filename("отчёт 2026.tar.gz"), "отчёт 2026.tar.gz");
+        assert_eq!(sanitize_win_filename("CON"), "_CON");
+        assert_eq!(sanitize_win_filename("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_win_filename("COM1.log"), "_COM1.log");
+    }
+
+    #[test]
+    fn safe_local_child_blocks_traversal_and_separators() {
+        let base = std::path::Path::new("target_dl");
+        assert!(safe_local_child(base, "../.bashrc").is_err());
+        assert!(safe_local_child(base, "/abs").is_err());
+        assert!(safe_local_child(base, r"..\Startup\x.bat").is_err());
+        assert!(safe_local_child(base, r"C:\evil.exe").is_err());
+        assert!(safe_local_child(base, ".").is_err());
+        assert!(safe_local_child(base, "..").is_err());
+        assert_eq!(safe_local_child(base, "CON").unwrap(), base.join("_CON"));
+        assert_eq!(safe_local_child(base, "ok.txt").unwrap(), base.join("ok.txt"));
     }
 }

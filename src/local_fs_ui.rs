@@ -68,7 +68,17 @@ pub struct LocalFsState {
     marquee_active: bool,
     suppress_next_click: bool,
 
+    // Background directory/drive refresh channel (keeps UI thread responsive on slow/network drives)
+    refresh_rx: Option<std::sync::mpsc::Receiver<RefreshResult>>,
+    refresh_seq: u64,
     initialized: bool,
+}
+
+struct RefreshResult {
+    seq: u64,
+    path: PathBuf,
+    entries: Result<Vec<LocalEntry>, String>,
+    drives: Option<Vec<PathBuf>>,
 }
 
 impl Default for LocalFsState {
@@ -89,7 +99,7 @@ impl Default for LocalFsState {
             sort_asc: true,
             last_error: None,
             last_notice: None,
-            drives: detect_drives(),
+            drives: Vec::new(),
             show_mkdir_modal: false,
             mkdir_name: String::new(),
             rename_target: None,
@@ -101,6 +111,8 @@ impl Default for LocalFsState {
             marquee_base: BTreeSet::new(),
             marquee_active: false,
             suppress_next_click: false,
+            refresh_rx: None,
+            refresh_seq: 0,
             initialized: false,
         }
     }
@@ -176,6 +188,33 @@ fn is_hidden_entry(name: &str, _meta: &std::fs::Metadata) -> bool {
     is_hidden_name(name)
 }
 
+fn read_local_dir_entries(path: &Path, show_hidden: bool) -> Result<Vec<LocalEntry>, String> {
+    let read = std::fs::read_dir(path)
+        .map_err(|e| format!("Нет доступа к {}: {e}", path.display()))?;
+    let mut list = Vec::new();
+    for item in read.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if name == "." || name == ".." {
+            continue;
+        }
+        let full_path = item.path();
+        let Ok(meta) = std::fs::metadata(&full_path) else {
+            continue;
+        };
+        if !show_hidden && is_hidden_entry(&name, &meta) {
+            continue;
+        }
+        list.push(LocalEntry {
+            name,
+            full_path,
+            is_dir: meta.is_dir(),
+            size: if meta.is_dir() { 0 } else { meta.len() },
+            mtime: meta.modified().ok(),
+        });
+    }
+    Ok(list)
+}
+
 impl LocalFsState {
     pub fn is_initialized(&self) -> bool {
         self.initialized
@@ -187,7 +226,36 @@ impl LocalFsState {
 
     pub fn ensure_initialized(&mut self) {
         if !self.initialized {
-            self.refresh();
+            self.start_refresh(true, None);
+        }
+    }
+
+    pub fn poll_refresh(&mut self) {
+        let done = self.refresh_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(res) = done {
+            self.refresh_rx = None;
+            if res.seq != self.refresh_seq {
+                return;
+            }
+            if let Some(drives) = res.drives {
+                self.drives = drives;
+            }
+            match res.entries {
+                Ok(list) => {
+                    self.entries = list;
+                    self.path_input = res.path.to_string_lossy().into_owned();
+                    self.last_error = None;
+                    self.selected_paths.retain(|p| {
+                        self.entries
+                            .iter()
+                            .any(|e| e.full_path.to_string_lossy() == p.as_str())
+                    });
+                }
+                Err(msg) => {
+                    self.last_error = Some(msg);
+                    self.entries.clear();
+                }
+            }
         }
     }
 
@@ -205,56 +273,65 @@ impl LocalFsState {
             self.selected_paths.clear();
             self.selection_anchor = None;
         }
-        self.refresh();
+        self.start_refresh(false, None);
     }
 
     pub fn refresh(&mut self) {
+        self.start_refresh(true, None);
+    }
+
+    pub fn start_refresh(&mut self, include_drives: bool, ctx: Option<egui::Context>) {
+        self.initialized = true;
+        self.refresh_seq = self.refresh_seq.wrapping_add(1);
+        let seq = self.refresh_seq;
+        let path = self.current_path.clone();
+        let show_hidden = self.show_hidden;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.refresh_rx = Some(rx);
+        std::thread::spawn(move || {
+            let drives = if include_drives {
+                Some(detect_drives())
+            } else {
+                None
+            };
+            let entries = read_local_dir_entries(&path, show_hidden);
+            let _ = tx.send(RefreshResult {
+                seq,
+                path,
+                entries,
+                drives,
+            });
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+    }
+
+    #[cfg(test)]
+    fn refresh_sync(&mut self) {
         self.initialized = true;
         self.drives = detect_drives();
-        let read = match std::fs::read_dir(&self.current_path) {
-            Ok(rd) => rd,
+        match read_local_dir_entries(&self.current_path, self.show_hidden) {
+            Ok(list) => {
+                self.entries = list;
+                self.last_error = None;
+            }
             Err(e) => {
-                self.last_error = Some(format!("Нет доступа к {}: {e}", self.current_path.display()));
+                self.last_error = Some(e);
                 self.entries.clear();
-                return;
             }
-        };
-
-        let mut list = Vec::new();
-        for item in read.flatten() {
-            let name = item.file_name().to_string_lossy().into_owned();
-            if name == "." || name == ".." {
-                continue;
-            }
-            let full_path = item.path();
-            let Ok(meta) = std::fs::metadata(&full_path) else {
-                continue;
-            };
-            if !self.show_hidden && is_hidden_entry(&name, &meta) {
-                continue;
-            }
-            list.push(LocalEntry {
-                name,
-                full_path,
-                is_dir: meta.is_dir(),
-                size: if meta.is_dir() { 0 } else { meta.len() },
-                mtime: meta.modified().ok(),
-            });
         }
-        self.entries = list;
-        self.path_input = self.current_path.to_string_lossy().into_owned();
-        self.last_error = None;
-        self.selected_paths.retain(|p| {
-            self.entries
-                .iter()
-                .any(|e| e.full_path.to_string_lossy() == p.as_str())
-        });
     }
 
     pub fn create_dir(&mut self, name: &str) -> Result<(), String> {
         let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return Err("Введите имя папки".to_owned());
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+        {
+            return Err("Некорректное имя папки".to_owned());
         }
         let target = self.current_path.join(trimmed);
         std::fs::create_dir(&target).map_err(|e| format!("Не удалось создать папку: {e}"))?;
@@ -265,11 +342,19 @@ impl LocalFsState {
 
     pub fn rename_item(&mut self, old_path: &Path, new_name: &str) -> Result<(), String> {
         let trimmed = new_name.trim();
-        if trimmed.is_empty() {
-            return Err("Введите новое имя".to_owned());
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+        {
+            return Err("Некорректное имя (не должно содержать / \\ или ..)".to_owned());
         }
         let parent = old_path.parent().unwrap_or(&self.current_path);
         let new_path = parent.join(trimmed);
+        if new_path != old_path && new_path.exists() {
+            return Err(format!("Файл или папка «{trimmed}» уже существует"));
+        }
         std::fs::rename(old_path, &new_path)
             .map_err(|e| format!("Не удалось переименовать: {e}"))?;
         self.last_notice = Some(format!("Переименовано в: {trimmed}"));
@@ -555,7 +640,10 @@ pub fn show_local_fs_pane(
     in_app_drag_active: bool,
     lang: Language,
 ) -> Vec<LocalFsUiAction> {
-    state.ensure_initialized();
+    if !state.initialized {
+        state.start_refresh(true, Some(ui.ctx().clone()));
+    }
+    state.poll_refresh();
     let mut actions = Vec::new();
 
     let pane_w = ui.max_rect().width().max(240.0);
@@ -1519,10 +1607,37 @@ pub fn show_local_fs_pane(
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .open(&mut open)
             .show(ui.ctx(), |ui| {
-                ui.label(format!(
-                    "{}: {count}",
-                    lang.t("Будет удалено навсегда", "Will be permanently deleted")
-                ));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} ({count}):",
+                        lang.t(
+                            "Будет удалено навсегда (мимо Корзины)",
+                            "Will be permanently deleted (bypasses Recycle Bin)"
+                        )
+                    ))
+                    .color(theme::accent_amber()),
+                );
+                ui.add_space(4.0);
+                for (_, name, is_dir) in targets.iter().take(8) {
+                    let prefix = if *is_dir { "[dir] " } else { "" };
+                    ui.label(
+                        egui::RichText::new(format!("• {prefix}{name}"))
+                            .monospace()
+                            .size(11.5)
+                            .color(theme::text_primary()),
+                    );
+                }
+                if count > 8 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {}",
+                            lang.t("...и ещё", "...and"),
+                            count - 8
+                        ))
+                        .size(11.5)
+                        .color(theme::text_muted()),
+                    );
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui
@@ -1564,9 +1679,10 @@ mod tests {
 
         let mut st = LocalFsState {
             show_hidden: false,
+            current_path: root.clone(),
             ..Default::default()
         };
-        st.navigate(root.clone());
+        st.refresh_sync();
 
         let vis = st.visible_entries();
         assert_eq!(vis.len(), 3);
@@ -1575,7 +1691,7 @@ mod tests {
         assert_eq!(vis[2].name, "beta.txt");
 
         st.show_hidden = true;
-        st.refresh();
+        st.refresh_sync();
         assert_eq!(st.visible_entries().len(), 4);
 
         st.sort_col = SortColumn::Size;
@@ -1587,6 +1703,9 @@ mod tests {
         st.create_dir("new_sub").unwrap();
         assert!(root.join("new_sub").is_dir());
 
+        // Rename rejects path traversal and existing destinations
+        assert!(st.rename_item(&root.join("alpha.txt"), "../escape").is_err());
+        assert!(st.rename_item(&root.join("alpha.txt"), "beta.txt").is_err());
         st.rename_item(&root.join("alpha.txt"), "gamma.txt").unwrap();
         assert!(root.join("gamma.txt").exists());
 

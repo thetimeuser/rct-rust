@@ -232,8 +232,8 @@ pub fn show_mcp_view(
 
             ui.label(
                 egui::RichText::new(lang.t(
-                    "Безопасный локальный шлюз Model Context Protocol — ИИ работает с серверами по зашифрованным ключам с гранулярными правами, без передачи паролей.",
-                    "Secure local Model Context Protocol gateway — AI agents access servers through encrypted keys and granular RBAC without ever seeing passwords.",
+                    "Локальный коннектор MCP для подключения ИИ-ассистентов к серверам по ключам доступа с разграничением прав.",
+                    "Local MCP connector for granting AI assistants access to servers using access keys with configurable permissions.",
                 ))
                 .size(12.5)
                 .color(theme::text_muted()),
@@ -474,10 +474,9 @@ fn show_overview_tab(
                 }
                 ui.label(
                     egui::RichText::new(lang.t(
-                        "• HTTP: /mcp   • SSE: /sse   • Health: /health   • CLI: rct_rust --mcp",
-                        "• HTTP: /mcp   • SSE: /sse   • Health: /health   • CLI: rct_rust --mcp",
+                        "Доступен только на этом устройстве",
+                        "Accessible on this device only",
                     ))
-                    .monospace()
                     .size(11.0)
                     .color(theme::text_muted()),
                 );
@@ -519,8 +518,8 @@ fn show_overview_tab(
             if config.keys.is_empty() {
                 ui.label(
                     egui::RichText::new(lang.t(
-                        "Сначала создайте хотя бы один зашифрованный ключ доступа — он появится здесь и сгенерирует готовый JSON для Cursor, Claude Desktop, Windsurf и Antigravity.",
-                        "Create at least one encrypted access key first — ready-to-paste JSON configs for Cursor, Claude Desktop, Windsurf, and Antigravity will appear here.",
+                        "Создайте хотя бы один ключ доступа для формирования конфигурации подключения.",
+                        "Create at least one access key to generate a connection configuration.",
                     ))
                     .size(12.5)
                     .color(theme::text_muted()),
@@ -645,7 +644,7 @@ fn show_keys_tab(
 
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new(lang.t("Зашифрованные ключи доступа", "Encrypted Access Keys"))
+            egui::RichText::new(lang.t("Ключи доступа", "Access Keys"))
                 .size(15.0)
                 .strong()
                 .color(theme::text_primary()),
@@ -677,7 +676,7 @@ fn show_keys_tab(
                 let title = if form.editing_id.is_some() {
                     lang.t("Редактирование прав ключа", "Edit Key Permissions")
                 } else {
-                    lang.t("Новый зашифрованный ключ MCP", "New Encrypted MCP Key")
+                    lang.t("Новый ключ доступа MCP", "New MCP Access Key")
                 };
                 ui.label(egui::RichText::new(title).size(14.0).strong().color(theme::palette().text_strong));
                 ui.add_space(8.0);
@@ -787,8 +786,8 @@ fn show_keys_tab(
                 ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(lang.t(
-                        "Ограничение путей SFTP (по одному на строку, пусто = без ограничений):",
-                        "Allowed SFTP path prefixes (one per line, empty = unrestricted):",
+                        "Ограничение путей SFTP (по одному на строку, пусто = без ограничений). Ограничивает SFTP и включает подтверждение для ssh_exec:",
+                        "Allowed SFTP path prefixes (one per line, empty = unrestricted). Confines SFTP ops and requires approval for ssh_exec:",
                     ))
                     .size(12.0)
                     .color(theme::text_muted()),
@@ -849,14 +848,14 @@ fn show_keys_tab(
                         if !config.enabled {
                             config.enabled = true;
                             ui_state.set_notice(lang.t(
-                                "Ключ создан, зашифрован и скопирован — MCP-сервер запущен автоматически",
-                                "Key created, encrypted, and copied — MCP server started automatically",
+                                "Ключ создан и скопирован в буфер обмена — сервер MCP запущен",
+                                "Key created and copied to clipboard — MCP server started",
                             ));
                             *action = McpUiAction::StartServer;
                         } else {
                             ui_state.set_notice(lang.t(
-                                "Ключ создан, зашифрован и скопирован в буфер обмена",
-                                "Key created, encrypted, and copied to clipboard",
+                                "Ключ создан и скопирован в буфер обмена",
+                                "Key created and copied to clipboard",
                             ));
                             *action = McpUiAction::SaveConfig;
                         }
@@ -952,8 +951,9 @@ fn show_keys_tab(
                 if key.permissions.allow_sftp_write { caps.push("write"); }
                 if key.permissions.allow_sftp_delete { caps.push("delete"); }
                 if key.permissions.allow_ssh_exec { caps.push("exec"); }
-                let used = key
-                    .last_used_at
+                let used = runtime_state
+                    .key_last_used(key.id)
+                    .or(key.last_used_at)
                     .map(format_ts)
                     .unwrap_or_else(|| lang.t("не использовался", "never used").to_owned());
                 ui.label(
@@ -1325,63 +1325,62 @@ pub fn show_mcp_approval_modal(ui: &mut egui::Ui, runtime_state: &McpRuntimeStat
         return;
     };
     let ctx = ui.ctx().clone();
-    let screen = ctx.content_rect();
-    let bg_painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Middle,
-        egui::Id::unique("mcp_approval_scrim"),
-    ));
-    bg_painter.rect_filled(screen, CornerRadius::ZERO, theme::palette().modal_backdrop);
 
-    egui::Area::new(egui::Id::unique("mcp_approval_modal"))
-        .order(egui::Order::Foreground)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .show(&ctx, |ui| {
+    egui::Modal::new(egui::Id::unique("mcp_approval_modal"))
+        .backdrop_color(theme::palette().modal_backdrop)
+        .frame(
             egui::Frame::new()
                 .fill(theme::bg_surface())
                 .stroke(Stroke::new(1.5, theme::accent_amber()))
                 .corner_radius(CornerRadius::same(12))
-                .inner_margin(egui::Margin::same(20))
+                .inner_margin(egui::Margin::same(20)),
+        )
+        .show(&ctx, |ui| {
+            ui.set_width(500.0);
+            let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+            ui.horizontal(|ui| {
+                loader_ui::paint_icon(ui.painter(), ic_r, IconKind::Plug, theme::accent_amber());
+                ui.label(
+                    egui::RichText::new(lang.t(
+                        "Подтверждение команды от ИИ-агента",
+                        "Confirm AI Agent Command",
+                    ))
+                    .size(16.0)
+                    .strong()
+                    .color(theme::palette().text_strong),
+                );
+            });
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}: {} ({})  •  {}: {}",
+                    lang.t("Агент", "Agent"),
+                    ap.agent_name,
+                    ap.key_name,
+                    lang.t("Сервер", "Server"),
+                    ap.profile_name
+                ))
+                .size(12.5)
+                .color(theme::text_muted()),
+            );
+            ui.label(
+                egui::RichText::new(&ap.reason)
+                    .size(12.0)
+                    .color(theme::accent_amber()),
+            );
+            ui.add_space(10.0);
+            egui::Frame::new()
+                .fill(theme::bg_terminal())
+                .stroke(Stroke::new(1.0, theme::border_strong()))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
-                    ui.set_width(500.0);
-                    let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                    ui.horizontal(|ui| {
-                        loader_ui::paint_icon(ui.painter(), ic_r, IconKind::Plug, theme::accent_amber());
-                        ui.label(
-                            egui::RichText::new(lang.t(
-                                "Подтверждение команды от ИИ-агента",
-                                "Confirm AI Agent Command",
-                            ))
-                            .size(16.0)
-                            .strong()
-                            .color(theme::palette().text_strong),
-                        );
-                    });
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}: {} ({})  •  {}: {}",
-                            lang.t("Агент", "Agent"),
-                            ap.agent_name,
-                            ap.key_name,
-                            lang.t("Сервер", "Server"),
-                            ap.profile_name
-                        ))
-                        .size(12.5)
-                        .color(theme::text_muted()),
-                    );
-                    ui.label(
-                        egui::RichText::new(&ap.reason)
-                            .size(12.0)
-                            .color(theme::accent_amber()),
-                    );
-                    ui.add_space(10.0);
-                    egui::Frame::new()
-                        .fill(theme::bg_terminal())
-                        .stroke(Stroke::new(1.0, theme::border_strong()))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::same(12))
+                    ui.set_width(474.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("mcp_approval_cmd_scroll")
+                        .max_height(180.0)
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.set_width(474.0);
                             ui.label(
                                 egui::RichText::new(&ap.command)
                                     .monospace()
@@ -1389,28 +1388,34 @@ pub fn show_mcp_approval_modal(ui: &mut egui::Ui, runtime_state: &McpRuntimeStat
                                     .color(theme::palette().text_strong),
                             );
                         });
-                    if pending.len() > 1 {
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} {}",
-                                lang.t("Ещё в очереди:", "More in queue:"),
-                                pending.len() - 1
-                            ))
-                            .size(11.0)
-                            .color(theme::text_muted()),
-                        );
-                    }
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(theme::primary_button(lang.t("Разрешить выполнение", "Approve"))).clicked() {
-                            runtime_state.resolve_approval(ap.id, true);
-                        }
-                        if ui.add(theme::regular_button(lang.t("Отклонить", "Deny"))).clicked() {
-                            runtime_state.resolve_approval(ap.id, false);
-                        }
-                    });
                 });
+            if pending.len() > 1 {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} {}",
+                        lang.t("Ещё в очереди:", "More in queue:"),
+                        pending.len() - 1
+                    ))
+                    .size(11.0)
+                    .color(theme::text_muted()),
+                );
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(theme::primary_button(lang.t("Разрешить выполнение", "Approve")))
+                    .clicked()
+                {
+                    runtime_state.resolve_approval(ap.id, true);
+                }
+                if ui
+                    .add(theme::regular_button(lang.t("Отклонить", "Deny")))
+                    .clicked()
+                {
+                    runtime_state.resolve_approval(ap.id, false);
+                }
+            });
         });
 }
 
