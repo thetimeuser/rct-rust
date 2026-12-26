@@ -32,6 +32,9 @@ pub struct SnowOverlay {
     garland_tex: Option<TextureHandle>,
     elapsed: f32,
     last_frame: Option<Instant>,
+    reveal_opacity: f32,
+    settle_frames: u8,
+    last_viewport_size: Option<(u32, u32)>,
 }
 
 impl Default for SnowOverlay {
@@ -589,7 +592,26 @@ impl SnowOverlay {
             garland_tex: None,
             elapsed: 0.0,
             last_frame: None,
+            reveal_opacity: 0.0,
+            settle_frames: 3,
+            last_viewport_size: None,
         }
+    }
+
+    /// Defers snow rendering for a few frames and fades it in smoothly after open/restore/resize.
+    pub fn reset_reveal_delay(&mut self) {
+        self.reveal_opacity = 0.0;
+        self.settle_frames = 3;
+        self.last_frame = None;
+    }
+
+    fn step_reveal(&mut self, dt: f32) -> f32 {
+        if self.settle_frames > 0 {
+            self.settle_frames -= 1;
+            return 0.0;
+        }
+        self.reveal_opacity = (self.reveal_opacity + dt / 0.28).min(1.0);
+        self.reveal_opacity
     }
 
     fn ensure_textures(
@@ -621,9 +643,23 @@ impl SnowOverlay {
 
     pub fn paint(&mut self, ctx: &egui::Context, enabled: bool, paused: bool) {
         if !enabled || paused {
-            self.last_frame = None;
+            self.reset_reveal_delay();
             return;
         }
+
+        let rect = ctx.content_rect();
+        let w = rect.width().max(100.0);
+        let h = rect.height().max(100.0);
+        let cur_size = (w.round() as u32, h.round() as u32);
+        if let Some((pw, ph)) = self.last_viewport_size
+            && (pw.abs_diff(cur_size.0) > 80 || ph.abs_diff(cur_size.1) > 80)
+        {
+            self.last_viewport_size = Some(cur_size);
+            self.reset_reveal_delay();
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return;
+        }
+        self.last_viewport_size = Some(cur_size);
 
         let now = Instant::now();
         let dt = self
@@ -633,9 +669,12 @@ impl SnowOverlay {
         self.last_frame = Some(now);
         self.elapsed += dt;
 
-        let rect = ctx.content_rect();
-        let w = rect.width().max(100.0);
-        let h = rect.height().max(100.0);
+        let reveal = self.step_reveal(dt);
+        if reveal <= 0.0 {
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return;
+        }
+
         let is_light = crate::theme::is_light();
 
         let (atlas_id, garland_id) = self.ensure_textures(ctx, w.round() as usize, is_light);
@@ -652,10 +691,12 @@ impl SnowOverlay {
             Pos2::new(rect.max.x, rect.min.y + 32.0 + GARLAND_H as f32),
         );
         let mut g_mesh = Mesh::with_texture(garland_id);
+        let garland_tint =
+            Color32::from_rgba_unmultiplied(255, 255, 255, (reveal * 255.0).round() as u8);
         g_mesh.add_rect_with_uv(
             garland_rect,
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
+            garland_tint,
         );
         painter.add(egui::Shape::mesh(g_mesh));
 
@@ -687,10 +728,10 @@ impl SnowOverlay {
             let center = Pos2::new(rect.min.x + flake.nx * w, rect.min.y + flake.ny * h);
             let half_size = 5.5 + flake.depth * 6.5;
             let tint = if is_light {
-                let a = (44.0 + flake.depth * 101.0) as u8;
+                let a = ((44.0 + flake.depth * 101.0) * reveal).round() as u8;
                 Color32::from_rgba_unmultiplied(78, 140, 222, a)
             } else {
-                let a = (52.0 + flake.depth * 113.0) as u8;
+                let a = ((52.0 + flake.depth * 113.0) * reveal).round() as u8;
                 Color32::from_rgba_unmultiplied(234, 245, 255, a)
             };
 
@@ -791,5 +832,33 @@ mod tests {
         assert!(crest_white > 400, "expected crisp bright powdery snowbank crest");
         assert!(icicle_pixels > 40, "expected glossy hanging icicles near edges");
         assert!(aa_pixels > 300, "expected smooth 2x SSAA edge pixels");
+    }
+
+    #[test]
+    fn snow_overlay_defers_and_fades_in_after_reset() {
+        let mut snow = SnowOverlay::new();
+        assert_eq!(snow.reveal_opacity, 0.0);
+        assert_eq!(snow.settle_frames, 3);
+
+        // First 3 frames must stay completely hidden so the window settles first.
+        assert_eq!(snow.step_reveal(0.016), 0.0);
+        assert_eq!(snow.step_reveal(0.016), 0.0);
+        assert_eq!(snow.step_reveal(0.016), 0.0);
+        assert_eq!(snow.settle_frames, 0);
+
+        // Fade ramps monotonically to 1.0 over ~0.28s.
+        let mut prev = 0.0;
+        for _ in 0..25 {
+            let cur = snow.step_reveal(0.016);
+            assert!(cur >= prev, "reveal opacity must increase monotonically");
+            prev = cur;
+        }
+        assert_eq!(prev, 1.0);
+
+        // Reset restores settle delay and zero opacity.
+        snow.reset_reveal_delay();
+        assert_eq!(snow.reveal_opacity, 0.0);
+        assert_eq!(snow.settle_frames, 3);
+        assert_eq!(snow.step_reveal(0.05), 0.0);
     }
 }

@@ -53,13 +53,13 @@
 Open **[Releases](https://github.com/thetimeuser/rct-rust/releases/latest)** and select your platform:
 
 - **Windows (x86_64)**
-  - **`rct_0.3.2_stable.exe`** — installer (adds Start Menu and Desktop shortcuts, registers in Installed Apps, supports updates and removal).
-  - **`rct_0.3.2_portable.exe`** — portable executable requiring no installation.
+  - **`rct_0.3.3_stable.exe`** — installer (adds Start Menu and Desktop shortcuts, registers in Installed Apps, supports updates and removal).
+  - **`rct_0.3.3_portable.exe`** — portable executable requiring no installation.
 - **Linux (x86_64)**
-  - **`rct_0.3.2_linux_x86_64.tar.gz`** — archive containing the `rct_rust` executable.
+  - **`rct_0.3.3_linux_x86_64.tar.gz`** — archive containing the `rct_rust` executable.
 - **macOS (Apple Silicon / Intel)**
-  - **`rct_0.3.2_macos_arm64.tar.gz`** — for Apple Silicon (M1–M4).
-  - **`rct_0.3.2_macos_x86_64.tar.gz`** — for Intel Mac.
+  - **`rct_0.3.3_macos_arm64.tar.gz`** — for Apple Silicon (M1–M4).
+  - **`rct_0.3.3_macos_x86_64.tar.gz`** — for Intel Mac.
 
 > **macOS first launch:** builds are unsigned, so macOS Gatekeeper may block the first run. In the folder containing the extracted binary, run:
 > ```bash

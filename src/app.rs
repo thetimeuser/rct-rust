@@ -350,8 +350,10 @@ pub struct RctApp {
     tray: crate::tray::SystemTray,
     hwnd_attached: bool,
     hidden_in_tray: bool,
+    was_minimized: bool,
     allow_real_exit: bool,
     tray_anim: Option<TrayAnim>,
+    pending_win_cmd: Option<(u8, PendingWinCmd)>,
     did_shutdown: bool,
 
     // Smooth transition animations & cached status clock
@@ -370,13 +372,14 @@ pub struct RctApp {
 }
 
 enum TrayAnim {
-    Hiding {
-        started: Instant,
-        was_maximized: bool,
-    },
-    Showing {
-        started: Instant,
-    },
+    Hiding { started: Instant },
+    Showing { started: Instant },
+}
+
+#[derive(Clone, Copy)]
+enum PendingWinCmd {
+    Minimize,
+    SetMaximized(bool),
 }
 
 fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
@@ -401,6 +404,19 @@ fn paint_genie_to_tray(ctx: &egui::Context, full: Rect, eased: f32, is_showing: 
         egui::Order::Foreground,
         egui::Id::unique("rct_genie_tray_anim"),
     ));
+
+    // GPU-only themed veil so hide/restore fades cleanly without toggling Win32 WS_EX_LAYERED
+    let veil_bg = theme::bg_root();
+    let veil_a = if is_showing {
+        (progress * 165.0) as u8
+    } else {
+        (progress * 210.0) as u8
+    };
+    p.rect_filled(
+        full,
+        CornerRadius::ZERO,
+        Color32::from_rgba_unmultiplied(veil_bg.r(), veil_bg.g(), veil_bg.b(), veil_a),
+    );
 
     // Soft curved genie suction ribbon pulling the window toward the bottom-right tray
     let mut ribbon = egui::Mesh::default();
@@ -592,8 +608,10 @@ impl RctApp {
             tray,
             hwnd_attached: false,
             hidden_in_tray: false,
+            was_minimized: false,
             allow_real_exit: bench_fps,
             tray_anim: None,
+            pending_win_cmd: None,
             did_shutdown: false,
             last_active_view: ActiveView::Profiles,
             view_anim_at: past_anim,
@@ -630,6 +648,28 @@ impl RctApp {
             .is_some_and(|s| s.editor_state.tabs.iter().any(|t| t.is_dirty()))
     }
 
+    fn queue_win_cmd(&mut self, cmd: PendingWinCmd, ctx: &egui::Context) {
+        // Hide snow and wait 2 frames so Windows DWM snapshots a clean frame without snow artifacts.
+        self.snow.reset_reveal_delay();
+        self.pending_win_cmd = Some((2, cmd));
+        ctx.request_repaint();
+    }
+
+    fn restore_from_tray(&mut self, ctx: &egui::Context) {
+        self.hidden_in_tray = false;
+        self.tray_anim = Some(TrayAnim::Showing {
+            started: Instant::now(),
+        });
+        self.snow.reset_reveal_delay();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
+            self.tray.was_maximized(),
+        ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.tray.focus_main_window();
+        ctx.request_repaint();
+    }
+
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         if !self.tray.is_active() {
             self.allow_real_exit = true;
@@ -641,10 +681,10 @@ impl RctApp {
             return;
         }
         let egui_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        let was_maximized = self.tray.capture_window_state(egui_max);
+        let _ = self.tray.capture_window_state(egui_max);
+        self.snow.reset_reveal_delay();
         self.tray_anim = Some(TrayAnim::Hiding {
             started: Instant::now(),
-            was_maximized,
         });
         ctx.request_repaint();
     }
@@ -769,18 +809,8 @@ impl RctApp {
                 }
                 UpdateEvent::DownloadReady { path, .. } => {
                     if self.has_any_dirty_editor() {
-                        self.hidden_in_tray = false;
-                        self.tray_anim = Some(TrayAnim::Showing {
-                            started: Instant::now(),
-                        });
-                        self.tray.restore_main_window();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
-                            self.tray.was_maximized(),
-                        ));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        self.restore_from_tray(ctx);
                         self.confirm_dirty_action = Some(DirtyConfirmAction::ApplyUpdate(path));
-                        ctx.request_repaint();
                     } else {
                         self.apply_update_now(&path, ctx);
                     }
@@ -1138,10 +1168,10 @@ impl RctApp {
                 }
 
                 if min_resp.clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    self.queue_win_cmd(PendingWinCmd::Minimize, &ctx);
                 }
                 if max_resp.clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                    self.queue_win_cmd(PendingWinCmd::SetMaximized(!is_maximized), &ctx);
                 }
                 if close_resp
                     .on_hover_text(self.settings.language.t(
@@ -1164,7 +1194,7 @@ impl RctApp {
                     Sense::click_and_drag(),
                 );
                 if drag_resp.double_clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                    self.queue_win_cmd(PendingWinCmd::SetMaximized(!is_maximized), &ctx);
                 } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
@@ -3867,6 +3897,54 @@ fn format_speed(bps: f64) -> String {
 }
 
 impl eframe::App for RctApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        theme::bg_root().to_normalized_gamma_f32()
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Keep tray menu synced with MCP server state
+        self.tray
+            .set_mcp_running(self.mcp_state.status_snapshot().running);
+
+        // Poll native Windows system tray menu actions even when the window is hidden
+        for cmd in self.tray.poll_commands() {
+            match cmd {
+                crate::tray::TrayCommand::ShowWindow => {
+                    self.restore_from_tray(ctx);
+                }
+                crate::tray::TrayCommand::StopMcp => {
+                    if let Some(srv) = self.mcp_server.take() {
+                        srv.stop();
+                    }
+                    self.mcp_config.enabled = false;
+                    self.save_mcp_config();
+                    self.tray.set_mcp_running(false);
+                }
+                crate::tray::TrayCommand::ExitApp => {
+                    if self.has_any_dirty_editor() {
+                        self.restore_from_tray(ctx);
+                        self.confirm_dirty_action = Some(DirtyConfirmAction::ExitApp);
+                    } else {
+                        self.allow_real_exit = true;
+                        self.shutdown_fast();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Auto-restore window from tray if an MCP agent is waiting for manual command approval
+        if self.hidden_in_tray && self.mcp_state.has_pending_approval() {
+            self.restore_from_tray(ctx);
+        }
+
+        for sess in &mut self.sessions {
+            sess.poll_events(ctx, &mut self.temp_cache, &mut self.pending_host_keys);
+        }
+        self.poll_update_events(ctx);
+    }
+
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         if self.inject_primary_release {
             self.inject_primary_release = false;
@@ -3960,59 +4038,6 @@ impl eframe::App for RctApp {
             }
         }
 
-        // Keep tray menu synced with MCP server state
-        self.tray
-            .set_mcp_running(self.mcp_state.status_snapshot().running);
-
-        // Poll native Windows system tray menu actions
-        for cmd in self.tray.poll_commands() {
-            match cmd {
-                crate::tray::TrayCommand::ShowWindow => {
-                    self.hidden_in_tray = false;
-                    self.tray_anim = Some(TrayAnim::Showing {
-                        started: Instant::now(),
-                    });
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    if self.tray.was_maximized() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-                    } else {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-                    }
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    ctx.request_repaint();
-                }
-                crate::tray::TrayCommand::StopMcp => {
-                    if let Some(srv) = self.mcp_server.take() {
-                        srv.stop();
-                    }
-                    self.mcp_config.enabled = false;
-                    self.save_mcp_config();
-                    self.tray.set_mcp_running(false);
-                }
-                crate::tray::TrayCommand::ExitApp => {
-                    if self.has_any_dirty_editor() {
-                        self.hidden_in_tray = false;
-                        self.tray_anim = Some(TrayAnim::Showing {
-                            started: Instant::now(),
-                        });
-                        self.tray.restore_main_window();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
-                            self.tray.was_maximized(),
-                        ));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                        self.confirm_dirty_action = Some(DirtyConfirmAction::ExitApp);
-                        ctx.request_repaint();
-                    } else {
-                        self.allow_real_exit = true;
-                        self.shutdown_fast();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        return;
-                    }
-                }
-            }
-        }
-
         // Intercept Alt+F4 / OS close: minimize to tray only if tray icon is active
         if !self.bench_fps && ctx.input(|i| i.viewport().close_requested()) {
             if self.allow_real_exit || self.tray.exit_requested() {
@@ -4034,31 +4059,15 @@ impl eframe::App for RctApp {
         }
 
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        let mut paused_hidden = self.hidden_in_tray || is_minimized;
-
-        // Auto-restore window from tray if an MCP agent is waiting for manual command approval!
-        if paused_hidden && self.mcp_state.has_pending_approval() {
-            self.hidden_in_tray = false;
-            self.tray_anim = Some(TrayAnim::Showing {
-                started: Instant::now(),
-            });
-            self.tray.restore_main_window();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
-                self.tray.was_maximized(),
-            ));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            ctx.request_repaint();
-            paused_hidden = false;
+        if self.was_minimized && !is_minimized {
+            self.snow.reset_reveal_delay();
         }
+        self.was_minimized = is_minimized;
+
+        let paused_hidden = self.hidden_in_tray || is_minimized;
 
         theme::enforce_theme(&ctx, self.settings.theme);
         Self::handle_frameless_resize(&ctx);
-
-        for sess in &mut self.sessions {
-            sess.poll_events(&ctx, &mut self.temp_cache, &mut self.pending_host_keys);
-        }
-        self.poll_update_events(&ctx);
 
         // If hidden in tray, skip painting heavy effects / animations for near-zero CPU/GPU load
         if paused_hidden {
@@ -4105,7 +4114,11 @@ impl eframe::App for RctApp {
         }
         paint_transition_veil(&ctx, content_rect, self.view_anim_at, 0.18);
 
-        self.snow.paint(&ctx, self.settings.snow_effect, paused_hidden || self.tray_anim.is_some());
+        self.snow.paint(
+            &ctx,
+            self.settings.snow_effect,
+            paused_hidden || self.tray_anim.is_some() || self.pending_win_cmd.is_some(),
+        );
         self.show_profile_form_modal(ui);
         self.show_delete_profile_modal(ui);
         self.show_dirty_confirm_modal(ui);
@@ -4114,45 +4127,52 @@ impl eframe::App for RctApp {
         mcp_ui::show_mcp_approval_modal(ui, &self.mcp_state, self.settings.language);
         self.show_update_toast(&ctx);
 
-        // Drive macOS-style genie minimize/restore animation to & from the system tray
+        // Drive GPU-only macOS-style genie minimize/restore animation to & from the system tray
         if let Some(anim) = self.tray_anim.as_ref() {
             let full = ctx.content_rect();
             match *anim {
-                TrayAnim::Hiding {
-                    started,
-                    was_maximized,
-                } => {
-                    let t = (started.elapsed().as_secs_f32() / 0.21).clamp(0.0, 1.0);
+                TrayAnim::Hiding { started } => {
+                    let t = (started.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
                     let eased = t * t * (3.0 - 2.0 * t);
-                    let alpha = ((1.0 - eased) * 255.0).round() as u8;
-                    self.tray.set_window_alpha(alpha);
-                    if !was_maximized {
-                        self.tray
-                            .offset_window_from_saved((eased * 22.0) as i32, (eased * 32.0) as i32);
-                    }
                     paint_genie_to_tray(&ctx, full, eased, false);
                     if t >= 1.0 {
                         self.tray_anim = None;
                         self.hidden_in_tray = true;
-                        self.tray.hide_main_window();
-                        self.tray.restore_saved_position();
-                        self.tray.clear_window_layered();
+                        self.snow.reset_reveal_delay();
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                     } else {
                         ctx.request_repaint();
                     }
                 }
                 TrayAnim::Showing { started } => {
-                    let t = (started.elapsed().as_secs_f32() / 0.17).clamp(0.0, 1.0);
+                    let t = (started.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
                     let eased = 1.0 - (1.0 - t).powi(3);
-                    let alpha = (eased * 255.0).round().clamp(1.0, 255.0) as u8;
-                    self.tray.set_window_alpha(alpha);
                     paint_genie_to_tray(&ctx, full, eased, true);
                     if t >= 1.0 {
-                        self.tray.clear_window_layered();
                         self.tray_anim = None;
+                        self.snow.reset_reveal_delay();
+                        ctx.request_repaint();
                     } else {
                         ctx.request_repaint();
+                    }
+                }
+            }
+        }
+
+        // Dispatch deferred minimize/maximize after clean snow-free frames have been painted
+        if let Some((frames_left, cmd)) = self.pending_win_cmd {
+            if frames_left > 0 {
+                self.pending_win_cmd = Some((frames_left - 1, cmd));
+                ctx.request_repaint();
+            } else {
+                self.pending_win_cmd = None;
+                self.snow.reset_reveal_delay();
+                match cmd {
+                    PendingWinCmd::Minimize => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                    PendingWinCmd::SetMaximized(m) => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(m));
                     }
                 }
             }

@@ -1,6 +1,6 @@
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -46,8 +46,6 @@ pub struct SystemTray {
     exit_requested: Arc<AtomicBool>,
     was_maximized: Arc<AtomicBool>,
     #[cfg_attr(not(windows), allow(dead_code))]
-    saved_origin: Arc<Mutex<Option<(i32, i32)>>>,
-    #[cfg_attr(not(windows), allow(dead_code))]
     main_hwnd: Arc<AtomicIsize>,
     #[cfg_attr(not(windows), allow(dead_code))]
     tray_hwnd: Arc<AtomicIsize>,
@@ -63,7 +61,6 @@ impl SystemTray {
             active: Arc::new(AtomicBool::new(false)),
             exit_requested: Arc::new(AtomicBool::new(false)),
             was_maximized: Arc::new(AtomicBool::new(false)),
-            saved_origin: Arc::new(Mutex::new(None)),
             main_hwnd: Arc::new(AtomicIsize::new(0)),
             tray_hwnd: Arc::new(AtomicIsize::new(0)),
         }
@@ -77,7 +74,6 @@ impl SystemTray {
         let active = Arc::new(AtomicBool::new(false));
         let exit_requested = Arc::new(AtomicBool::new(false));
         let was_maximized = Arc::new(AtomicBool::new(false));
-        let saved_origin = Arc::new(Mutex::new(None));
         let main_hwnd = Arc::new(AtomicIsize::new(0));
         let tray_hwnd = Arc::new(AtomicIsize::new(0));
 
@@ -111,7 +107,6 @@ impl SystemTray {
             active,
             exit_requested,
             was_maximized,
-            saved_origin,
             main_hwnd,
             tray_hwnd,
         }
@@ -133,14 +128,12 @@ impl SystemTray {
     }
 
     #[cfg(windows)]
-    pub fn restore_main_window(&self) {
-        let raw = self.main_hwnd.load(Ordering::Acquire);
-        let was_max = self.was_maximized.load(Ordering::Acquire);
-        win32_tray::show_hwnd(raw, was_max);
+    pub fn focus_main_window(&self) {
+        win32_tray::focus_hwnd(self.main_hwnd.load(Ordering::Acquire));
     }
 
     #[cfg(not(windows))]
-    pub fn restore_main_window(&self) {}
+    pub fn focus_main_window(&self) {}
 
     pub fn attach_main_hwnd(&self, hwnd: isize) {
         if hwnd != 0 {
@@ -170,12 +163,6 @@ impl SystemTray {
         let raw = self.main_hwnd.load(Ordering::Acquire);
         let is_max = egui_maximized || win32_tray::is_zoomed(raw);
         self.was_maximized.store(is_max, Ordering::Release);
-        if !is_max
-            && let Some(origin) = win32_tray::window_origin(raw)
-            && let Ok(mut g) = self.saved_origin.lock()
-        {
-            *g = Some(origin);
-        }
         is_max
     }
 
@@ -184,50 +171,6 @@ impl SystemTray {
         self.was_maximized.store(egui_maximized, Ordering::Release);
         egui_maximized
     }
-
-    #[cfg(windows)]
-    pub fn set_window_alpha(&self, alpha: u8) {
-        win32_tray::set_alpha(self.main_hwnd.load(Ordering::Acquire), alpha);
-    }
-
-    #[cfg(not(windows))]
-    pub fn set_window_alpha(&self, _alpha: u8) {}
-
-    #[cfg(windows)]
-    pub fn clear_window_layered(&self) {
-        win32_tray::clear_layered(self.main_hwnd.load(Ordering::Acquire));
-    }
-
-    #[cfg(not(windows))]
-    pub fn clear_window_layered(&self) {}
-
-    #[cfg(windows)]
-    pub fn offset_window_from_saved(&self, dx: i32, dy: i32) {
-        if self.was_maximized() {
-            return;
-        }
-        let origin = self.saved_origin.lock().ok().and_then(|g| *g);
-        if let Some((x, y)) = origin {
-            win32_tray::move_window(self.main_hwnd.load(Ordering::Acquire), x + dx, y + dy);
-        }
-    }
-
-    #[cfg(not(windows))]
-    pub fn offset_window_from_saved(&self, _dx: i32, _dy: i32) {}
-
-    #[cfg(windows)]
-    pub fn restore_saved_position(&self) {
-        if self.was_maximized() {
-            return;
-        }
-        let origin = self.saved_origin.lock().ok().and_then(|g| *g);
-        if let Some((x, y)) = origin {
-            win32_tray::move_window(self.main_hwnd.load(Ordering::Acquire), x, y);
-        }
-    }
-
-    #[cfg(not(windows))]
-    pub fn restore_saved_position(&self) {}
 
     pub fn poll_commands(&self) -> Vec<TrayCommand> {
         let mut out = Vec::new();
@@ -290,7 +233,7 @@ mod win32_tray {
     use std::sync::{mpsc, Arc};
     use windows::core::{w, BOOL, HSTRING, PCWSTR};
     use windows::Win32::Foundation::{
-        COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+        ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
     };
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::Shell::{
@@ -299,15 +242,12 @@ mod win32_tray {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
-        GetCursorPos, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsZoomed, LoadIconW, PostMessageW, PostQuitMessage,
-        RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
-        SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE,
-        HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, LWA_ALPHA, MF_SEPARATOR, MF_STRING, MSG,
-        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
-        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-        WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-        WM_USER, WNDCLASSEXW, WS_EX_LAYERED,
+        GetCursorPos, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, IsZoomed, LoadIconW,
+        PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+        SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, HICON, IDI_APPLICATION,
+        LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_RESTORE, TPM_NONOTIFY,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_CONTEXTMENU,
+        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSEXW,
     };
 
     const LOGO_PNG: &[u8] = include_bytes!("../assets/logo_128.png");
@@ -325,8 +265,6 @@ mod win32_tray {
         english: Arc<AtomicBool>,
         mcp_running: Arc<AtomicBool>,
         active: Arc<AtomicBool>,
-        was_maximized: Arc<AtomicBool>,
-        main_hwnd: Arc<AtomicIsize>,
         nid: NOTIFYICONDATAW,
         icon_owned: Option<HICON>,
     }
@@ -405,59 +343,11 @@ mod win32_tray {
         unsafe { IsZoomed(HWND(raw as *mut _)).as_bool() }
     }
 
-    pub fn window_origin(raw: isize) -> Option<(i32, i32)> {
-        if raw == 0 {
-            return None;
-        }
-        let mut r = RECT::default();
-        unsafe {
-            GetWindowRect(HWND(raw as *mut _), &mut r).ok()?;
-        }
-        Some((r.left, r.top))
-    }
-
-    pub fn set_alpha(raw: isize, alpha: u8) {
-        if raw == 0 {
-            return;
-        }
-        let hwnd = HWND(raw as *mut _);
-        unsafe {
-            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-            if (ex & (WS_EX_LAYERED.0 as i32)) == 0 {
-                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED.0 as i32));
+    pub fn focus_hwnd(raw: isize) {
+        if raw != 0 {
+            unsafe {
+                let _ = SetForegroundWindow(HWND(raw as *mut _));
             }
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
-        }
-    }
-
-    pub fn clear_layered(raw: isize) {
-        if raw == 0 {
-            return;
-        }
-        let hwnd = HWND(raw as *mut _);
-        unsafe {
-            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-            if (ex & (WS_EX_LAYERED.0 as i32)) != 0 {
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as i32));
-            }
-        }
-    }
-
-    pub fn move_window(raw: isize, x: i32, y: i32) {
-        if raw == 0 {
-            return;
-        }
-        unsafe {
-            let _ = SetWindowPos(
-                HWND(raw as *mut _),
-                None,
-                x,
-                y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
         }
     }
 
@@ -465,24 +355,6 @@ mod win32_tray {
         if raw != 0 {
             unsafe {
                 let _ = ShowWindow(HWND(raw as *mut _), SW_HIDE);
-            }
-        }
-    }
-
-    pub fn show_hwnd(raw: isize, was_maximized: bool) {
-        if raw != 0 {
-            // Start transparent so the Show animation fades/pops smoothly with zero flash
-            set_alpha(raw, 0);
-            let hwnd = HWND(raw as *mut _);
-            unsafe {
-                if was_maximized {
-                    let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
-                } else if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                } else {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                }
-                let _ = SetForegroundWindow(hwnd);
             }
         }
     }
@@ -516,8 +388,6 @@ mod win32_tray {
     }
 
     fn trigger_show(st: &TrayThreadState) {
-        let was_max = st.was_maximized.load(Ordering::Acquire);
-        show_hwnd(st.main_hwnd.load(Ordering::Acquire), was_max);
         let _ = st.tx.send(TrayCommand::ShowWindow);
         st.ctx.request_repaint();
     }
@@ -670,8 +540,8 @@ mod win32_tray {
         english: Arc<AtomicBool>,
         mcp_running: Arc<AtomicBool>,
         active: Arc<AtomicBool>,
-        was_maximized: Arc<AtomicBool>,
-        main_hwnd: Arc<AtomicIsize>,
+        _was_maximized: Arc<AtomicBool>,
+        _main_hwnd: Arc<AtomicIsize>,
         tray_hwnd_slot: Arc<AtomicIsize>,
     ) {
         unsafe {
@@ -729,8 +599,6 @@ mod win32_tray {
                     english,
                     mcp_running,
                     active: Arc::clone(&active),
-                    was_maximized,
-                    main_hwnd,
                     nid,
                     icon_owned,
                 });
